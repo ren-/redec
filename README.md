@@ -256,10 +256,16 @@ redec pseudo <binary> <addr|name>   # goto-form pseudo-C
 redec strings <binary>              # extracted strings
 redec imports <binary>              # PE imports: IAT slot, module, name/ordinal
 redec constants <binary> <value>    # find a value used as a 32/64-bit immediate
-redec xref <binary> <addr>          # code references to an address
-redec callers <binary> <addr>       # functions that call a function
+redec read <binary> <addr|name>     # all about one function: callers, calls, constants,
+                                    # strings, globals and their writers, open points, C
+redec xref <binary> <addr>          # calls, jumps, reads, writes, pointers in data,
+                                    # jump tables, exception table
+redec callers <binary> <addr>       # functions that call a function or jump to it
 redec callees <binary> <addr>       # functions a function calls
 redec audit <binary> [--json f]     # decompile everything, report what stayed unresolved
+redec account <binary> [--functions a,b] [--json f]  # writes the C leaves out
+redec match <old> <new> <addr>...   # the same function or data in another build;
+                                    # `@file` reads the addresses from a file
 redec bench <binary>                # analysis throughput
 redec decomp-all <binary> [--out d] # decompile every function in parallel
 redec bindiff <a> <b>               # diff two binaries (identical/added/removed)
@@ -276,7 +282,8 @@ redec ue <bin> [--class X] [--out sdk.h] [--json f]  # Unreal Engine classes, st
 
 `redec-mcp` speaks newline-delimited JSON-RPC 2.0 on stdio and exposes the tools
 `redec_info`, `redec_functions`, `redec_disasm`, `redec_decompile`, `redec_xref`,
-`redec_strings`, `redec_callers`, `redec_callees`, `redec_imports`. Loaded binaries
+`redec_strings`, `redec_callers`, `redec_callees`, `redec_imports`, `redec_read`,
+`redec_account`, `redec_match`. Loaded binaries
 are cached, so repeated queries are instant.
 
 Register it with Claude Code:
@@ -343,7 +350,14 @@ and the return type, and emits a typed signature with local declarations.
 - x86 / x64 only (the arch enum leaves room for ARM/MIPS/RISC-V).
 - Type recovery is lightweight: scalar types and widths, not full struct/field
   reconstruction.
-- Call-argument arity is heuristic (x64 integer convention registers).
+- Call-argument arity is heuristic: registers written before the call, and
+  parameters passed on unchanged to a direct callee that reads them. A call can
+  show more arguments than the callee takes; calls through a pointer do not show
+  parameters that are passed on unchanged.
+- `account` proves that no register or memory write is missing from the C. It does
+  not prove that an expression is right.
+- `match` uses code, callers, callees, strings, tables of names and the order of
+  functions. Copies that nothing tells apart are reported as not found.
 - The Capstone backend is behind a feature flag; iced-x86 is the default.
 - Unreal Engine reflection reads UE 5.3+ layouts only; earlier engines are not
   parsed yet.

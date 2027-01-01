@@ -2,6 +2,8 @@
 //! JSON-RPC 2.0). Exposes the redec engine as tools an agent can call. Loaded
 //! binaries are cached by path so repeated queries are cheap.
 
+use redec_core::account::{self, AccountStats};
+use redec_core::matching::Matcher;
 use redec_core::{cfg, Program};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -75,6 +77,21 @@ fn tool_list() -> Value {
             "inputSchema": { "type": "object", "properties": { "path": path, "target": target }, "required": ["path", "target"] }
         },
         {
+            "name": "redec_read",
+            "description": "All about the function at an address, in one text: what leads to it, calls, strings, constants with their values, globals and who writes them, what stayed unresolved, and the C. Start here to read a function.",
+            "inputSchema": { "type": "object", "properties": { "path": path, "target": target }, "required": ["path", "target"] }
+        },
+        {
+            "name": "redec_account",
+            "description": "Check the C of one function against its instructions: lists every register or memory write that the C leaves out.",
+            "inputSchema": { "type": "object", "properties": { "path": path, "target": target }, "required": ["path", "target"] }
+        },
+        {
+            "name": "redec_match",
+            "description": "Find functions or data of an older build in a newer one. Answers certain, likely or not found, with the reasons.",
+            "inputSchema": { "type": "object", "properties": { "path": { "type": "string", "description": "path to the older binary" }, "new_path": { "type": "string", "description": "path to the newer binary" }, "targets": { "type": "array", "items": { "type": "string" }, "description": "hex addresses or symbol names in the older binary" } }, "required": ["path", "new_path", "targets"] }
+        },
+        {
             "name": "redec_xref",
             "description": "Everything that refers to an address: calls, jumps, reads and writes of a global, pointers stored in data, the exception table, jump tables.",
             "inputSchema": { "type": "object", "properties": { "path": path, "target": target }, "required": ["path", "target"] }
@@ -108,6 +125,9 @@ fn handle_call(id: Option<Value>, req: &Value, cache: &mut HashMap<String, Progr
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
     let path = args.get("path").and_then(|p| p.as_str()).unwrap_or("");
 
+    if name == "redec_match" {
+        return tool_text(id, match_text(cache, path, &args).unwrap_or_else(|e| format!("error: {e}")));
+    }
     let prog = match get_program(cache, path) {
         Ok(p) => p,
         Err(e) => return tool_text(id, format!("error loading {path}: {e}")),
@@ -125,6 +145,14 @@ fn handle_call(id: Option<Value>, req: &Value, cache: &mut HashMap<String, Progr
         },
         "redec_decompile" => match resolve(prog, arg_target(&args)) {
             Some(va) => prog.decompile(&prog.find_function(va)).structured_c,
+            None => "could not resolve target".into(),
+        },
+        "redec_read" => match resolve(prog, arg_target(&args)) {
+            Some(va) => prog.read(va),
+            None => "could not resolve target".into(),
+        },
+        "redec_account" => match resolve(prog, arg_target(&args)) {
+            Some(va) => account_text(prog, va),
             None => "could not resolve target".into(),
         },
         "redec_xref" => match resolve(prog, arg_target(&args)) {
@@ -178,6 +206,35 @@ fn get_program<'a>(
         cache.insert(path.to_string(), Program::load(path)?);
     }
     Ok(cache.get(path).unwrap())
+}
+
+fn match_text(cache: &mut HashMap<String, Program>, old: &str, args: &Value) -> anyhow::Result<String> {
+    let new = args.get("new_path").and_then(|p| p.as_str()).unwrap_or("");
+    get_program(cache, old)?;
+    get_program(cache, new)?;
+    let (old, new) = (&cache[old], &cache[new]);
+    let m = Matcher::new(old, new);
+    let mut s = String::new();
+    for t in args.get("targets").and_then(|t| t.as_array()).into_iter().flatten() {
+        let t = t.as_str().unwrap_or("");
+        match resolve(old, t) {
+            Some(va) => s.push_str(&m.find(va).text()),
+            None => s.push_str(&format!("{t}: could not resolve target")),
+        }
+        s.push('\n');
+    }
+    Ok(s)
+}
+
+fn account_text(prog: &Program, va: u64) -> String {
+    let d = prog.decompile(&prog.find_function(va));
+    let mut stats = AccountStats::default();
+    let losses = account::check(&prog.bin, &d, prog.resolver().clobbers, &mut stats);
+    let mut s = format!("{} writes the code needs, {} of them not in the C\n", stats.live_writes, losses.len());
+    for l in losses {
+        s.push_str(&format!("{:#x}\t{}\t{}\n", l.ip, l.text, l.what));
+    }
+    s
 }
 
 fn resolve(prog: &Program, target: &str) -> Option<u64> {

@@ -177,7 +177,7 @@ impl Program {
 }
 
 /// How the rip-relative operand is used, and how many bytes of it.
-fn data_access(insn: &Instruction, factory: &mut InstructionInfoFactory) -> (How, usize) {
+pub(crate) fn data_access(insn: &Instruction, factory: &mut InstructionInfoFactory) -> (How, usize) {
     let memory = (0..insn.op_count()).find(|&i| insn.op_kind(i) == OpKind::Memory);
     let info = factory.info(insn);
     let how = match memory.map(|i| info.op_access(i)) {

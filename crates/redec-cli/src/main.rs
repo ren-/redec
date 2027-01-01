@@ -89,6 +89,9 @@ enum Cmd {
         #[arg(long)]
         names: Option<PathBuf>,
     },
+    /// All about one function: what leads to it, calls, constants, strings,
+    /// globals and who writes them, what stayed unresolved, and the C.
+    Read { binary: PathBuf, target: String },
     /// Where functions or data of one build are in another, and how sure that is.
     Match {
         old: PathBuf,
@@ -168,6 +171,11 @@ fn main() -> Result<()> {
         Cmd::Bench { binary } => bench(&binary),
         Cmd::DecompAll { binary, out } => decomp_all(&binary, out),
         Cmd::Dump { binary, out, names } => dump::dump(&binary, &out, names),
+        Cmd::Read { binary, target } => {
+            let p = Program::load(&binary)?;
+            print!("{}", p.read(resolve(&p, &target)?));
+            Ok(())
+        }
         Cmd::Match { old, new, addresses, json } => matches(&old, &new, &addresses, json),
         Cmd::Bindiff { a, b } => bindiff(&a, &b),
         Cmd::ExportHeaders { binary, out } => export(&binary, &out, redec_core::export::headers),

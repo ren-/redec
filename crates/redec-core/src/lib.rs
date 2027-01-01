@@ -22,6 +22,7 @@ pub mod lift;
 pub mod loader;
 pub mod matching;
 pub mod program;
+pub mod reading;
 pub mod refs;
 pub mod resolve;
 pub mod stack;

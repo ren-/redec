@@ -772,3 +772,68 @@ fn match_tells_copies_apart_or_says_so() {
         assert_eq!((r.new, r.sure), (None, Sure::NotFound), "{}", r.text());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Everything about one function
+// ---------------------------------------------------------------------------
+
+/// The pack names the caller, the callee, the constant with its value, the
+/// string, who else writes the global, and the call it cannot follow.
+#[test]
+fn read_lists_what_the_function_uses() {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    let (caller, helper, writer) = (TEXT + 0x100, TEXT + 0x200, TEXT + 0x300);
+    let data = RDATA + 0x1000;
+    let at = |va: u64| MemoryOperand::with_base_displ(RIP, va as i64);
+    let f = assemble(&[
+        Instruction::with2(Code::Sub_rm64_imm8, RSP, 0x28).unwrap(),
+        Instruction::with2(Code::Movss_xmm_xmmm32, XMM0, at(RDATA)).unwrap(),
+        Instruction::with2(Code::Mulss_xmm_xmmm32, XMM0, at(data)).unwrap(),
+        Instruction::with2(Code::Movss_xmmm32_xmm, MemoryOperand::with_base_displ(RCX, 8), XMM0).unwrap(),
+        Instruction::with2(Code::Lea_r64_m, RCX, at(RDATA + 0x10)).unwrap(),
+        Instruction::with_branch(Code::Call_rel32_64, helper).unwrap(),
+        Instruction::with1(Code::Call_rm64, MemoryOperand::with_base_displ(RAX, 0x18)).unwrap(),
+        Instruction::with2(Code::Add_rm64_imm8, RSP, 0x28).unwrap(),
+        Instruction::with(Code::Retnq),
+    ]);
+    let call = |va, to| {
+        assemble_at(
+            va,
+            &[
+                Instruction::with2(Code::Sub_rm64_imm8, RSP, 0x28).unwrap(),
+                Instruction::with_branch(Code::Call_rel32_64, to).unwrap(),
+                Instruction::with2(Code::Add_rm64_imm8, RSP, 0x28).unwrap(),
+                Instruction::with(Code::Retnq),
+            ],
+        )
+    };
+    let (c, h) = (call(caller, TEXT), call(helper, writer));
+    let w = assemble_at(
+        writer,
+        &[Instruction::with2(Code::Movss_xmmm32_xmm, at(data), XMM1).unwrap(), Instruction::with(Code::Retnq)],
+    );
+    let mut rdata = vec![0u8; 0x40];
+    rdata[..4].copy_from_slice(&1.5f32.to_le_bytes());
+    rdata[0x10..0x1b].copy_from_slice(b"hello world");
+    let mut bin = image(&[(TEXT, &f), (caller, &c), (helper, &h), (writer, &w)], &rdata, &[]);
+    bin.sections.push(redec_core::loader::Section {
+        name: ".data".into(),
+        va: data,
+        size: 0x40,
+        executable: false,
+        writable: true,
+        data: vec![0; 0x40],
+    });
+    let text = redec_core::Program::from_binary(bin).read(TEXT + 4);
+    for want in [
+        "0x140001004 is inside it",
+        "0x140001100  sub_140001100  call",
+        "0x140001200  sub_140001200",
+        "as a float 1.5",
+        "\"hello world\"",
+        "write in 1 others: sub_140001300",
+        "[rax+18h]",
+    ] {
+        assert!(text.contains(want), "no {want} in\n{text}");
+    }
+}
