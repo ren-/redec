@@ -14,6 +14,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 /// Shorter code says too little to stand on its own.
 const TELLING: u32 = 6;
+/// Code this long that occurs once in each build hardly does so by chance.
+const LONG: u32 = 50;
 /// Displacements this large are addresses in the image, not field offsets.
 const FAR: u64 = 0x1_0000;
 /// Share of the links that must agree.
@@ -685,7 +687,11 @@ impl<'a> Matcher<'a> {
         if let Some(to) = out.new_function {
             out.new = if f == va { Some(to) } else { self.inside(f, to, va, out.same_code) };
             if out.new.is_none() {
-                out.reasons.push("the code around this address changed".into());
+                let starts = listing(self.old.p, f).iter().any(|x| x.0 == va);
+                out.reasons.push(match starts {
+                    true => "the code around this address changed".into(),
+                    false => "this address is not the start of an instruction".into(),
+                });
             }
             out.changed_callees = self.changed_callees(f);
         }
@@ -813,6 +819,15 @@ impl<'a> Matcher<'a> {
                 ((rivals == 0 || sole_led(&c)) && !doubt).then_some((c, sure))
             })
         };
+        // One changed callee does not speak against long code that only this
+        // function has in each build, when nothing else is near it.
+        let pick = pick.or_else(|| {
+            let once = self.old.copies(mine.hash).len() == 1 && self.new.copies(mine.hash).len() == 1;
+            let c = all.iter().find(|c| c.same)?;
+            let agree = c.kept as f64 >= AGREE * (c.kept + c.lost) as f64 && c.kept > 0;
+            let alone = all.iter().all(|r| r.va == c.va || r.like < 0.6);
+            (once && mine.insns >= LONG && agree && alone && c.led == led_total).then_some((c, Sure::Likely))
+        });
         let Some((c, sure)) = pick else {
             out.candidates = all.iter().take(5).filter(|c| c.like >= 0.3).map(|c| (c.va, (c.like * 100.0) as u32)).collect();
             let copies = self.new.copies(mine.hash).len();

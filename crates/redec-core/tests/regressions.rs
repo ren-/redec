@@ -773,6 +773,43 @@ fn match_tells_copies_apart_or_says_so() {
     }
 }
 
+/// A long function that moved and has one changed callee is still found, but
+/// never as certain. An address inside an instruction is named as such.
+#[test]
+fn match_finds_long_code_with_one_changed_callee() {
+    use redec_core::matching::{Matcher, Sure};
+    use redec_core::Program;
+    let program = |parts: &[(u64, Vec<u8>)]| {
+        let code: Vec<(u64, &[u8])> = parts.iter().map(|(va, b)| (*va, &b[..])).collect();
+        Program::from_binary(image(&code, &[], &[]))
+    };
+    let t = |n: u64| TEXT + 0x200 * n;
+    let mut callees = vec![t(2); 50];
+    callees.push(t(3));
+    let old = program(&[
+        (t(1), calls(t(1), 1000, &callees)),
+        (t(2), calls(t(2), 2000, &[t(3)])),
+        (t(3), worker(t(3), 7)),
+        (t(4), calls(t(4), 3000, &[t(3), t(3)])),
+    ]);
+    let moved = |last: u64| {
+        let mut callees = vec![t(2); 50];
+        callees.push(last);
+        program(&[
+            (t(2), calls(t(2), 2000, &[t(3)])),
+            (t(3), worker(t(3), 7)),
+            (t(4), calls(t(4), 3000, &[t(3), t(3)])),
+            (t(5), calls(t(5), 1000, &callees)),
+        ])
+    };
+    let new = moved(t(4));
+    let m = Matcher::new(&old, &new);
+    let r = m.find(t(1));
+    assert_eq!((r.new, r.sure), (Some(t(5)), Sure::Likely), "{}", r.text());
+    let r = m.find(t(1) + 1);
+    assert!(r.new.is_none() && r.text().contains("not the start of an instruction"), "{}", r.text());
+}
+
 // ---------------------------------------------------------------------------
 // Everything about one function
 // ---------------------------------------------------------------------------
