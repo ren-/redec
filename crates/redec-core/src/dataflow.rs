@@ -844,7 +844,8 @@ fn step_arg_state(s: &Stmt, mut st: u32) -> u32 {
 }
 
 /// Arguments are the convention registers that may have been written since the
-/// last call on some path, plus contiguous outgoing stack slots. Arguments stay
+/// last call on some path, those that still hold a parameter the callee reads,
+/// plus contiguous outgoing stack slots. Arguments stay
 /// register reads so later propagation can only inline values it has proven
 /// unchanged. Where a slot's integer and float registers were both written, the
 /// call lists both in `also` and [`settle_values`] decides.
@@ -881,8 +882,8 @@ fn recover_args(func: &mut LiftedFunction, graph: &Graph) {
         for i in 0..b.stmts.len() {
             let before = st;
             st = step_arg_state(&b.stmts[i], st);
-            let call_sp = match &b.stmts[i] {
-                Stmt::Call { ret: Some(_), sp, .. } => *sp,
+            let (call_sp, reads) = match &b.stmts[i] {
+                Stmt::Call { ret: Some(_), sp, reads, .. } => (*sp, *reads as u32),
                 Stmt::Store {
                     addr: Expr::StackAddr(o),
                     src,
@@ -931,8 +932,13 @@ fn recover_args(func: &mut LiftedFunction, graph: &Graph) {
                 }
             }
 
-            let int = |k: usize| before & (1 << k) != 0;
-            let float = |k: usize| before & (1 << (k + 4)) != 0;
+            // A parameter of this function that the callee reads is passed on.
+            let held = reads & before >> ENTRY & !(before >> RESULT) & 0xff;
+            let given = before & 0xff;
+            let free = !(given | given >> 4 | given << 4);
+            let given = given | held & free & !((held & 0xf) << 4);
+            let int = |k: usize| given & (1 << k) != 0;
+            let float = |k: usize| given & (1 << (k + 4)) != 0;
             let n = if stack_args.is_empty() {
                 (0..4).rev().find(|&k| int(k) || float(k)).map_or(0, |k| k + 1)
             } else {

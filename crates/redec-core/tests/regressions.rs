@@ -667,6 +667,37 @@ fn references_cover_jumps_pointers_and_tables() {
     assert_eq!(how(table), [(How::Read, b)]);
 }
 
+/// A parameter that only travels on to a callee is an argument of that call and
+/// a parameter of the function; one the callee ignores is neither.
+#[test]
+fn a_parameter_passed_on_unchanged_is_an_argument() {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    let callee = TEXT + 0x80;
+    let outer = assemble(&[
+        Instruction::with2(Code::Sub_rm64_imm8, RSP, 0x28).unwrap(),
+        Instruction::with2(Code::Lea_r64_m, RCX, MemoryOperand::with_base_displ(RCX, 0x40)).unwrap(),
+        Instruction::with_branch(Code::Call_rel32_64, callee).unwrap(),
+        Instruction::with2(Code::Add_rm64_imm8, RSP, 0x28).unwrap(),
+        Instruction::with(Code::Retnq),
+    ]);
+    // Reads rcx, rdx and xmm2, and writes r9 before reading it.
+    let inner = assemble_at(
+        callee,
+        &[
+            Instruction::with2(Code::Mov_rm64_r64, MemoryOperand::with_base(RCX), RDX).unwrap(),
+            Instruction::with2(Code::Movss_xmmm32_xmm, MemoryOperand::with_base_displ(RCX, 8), XMM2).unwrap(),
+            Instruction::with2(Code::Xor_r32_rm32, R9D, R9D).unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, MemoryOperand::with_base_displ(RCX, 0x10), R9).unwrap(),
+            Instruction::with(Code::Retnq),
+        ],
+    );
+    let bin = image(&[(TEXT, &outer), (callee, &inner)], &[], &[]);
+    let p = redec_core::Program::from_binary(bin);
+    let c = p.decompile(&p.find_function(TEXT)).structured_c;
+    assert!(c.contains("sub_140001080((rcx + 64), rdx, xmm2)") || c.contains("sub_140001080((rcx + 0x40), rdx, xmm2)"), "{c}");
+    assert!(!c.contains("r9") && !c.contains("xmm3"), "{c}");
+}
+
 // ---------------------------------------------------------------------------
 // The same function in another build
 // ---------------------------------------------------------------------------

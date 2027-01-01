@@ -224,7 +224,7 @@ pub fn lift_function(bin: &Binary, graph: &Cfg, res: &Resolver) -> LiftedFunctio
                 Expr::Imm(b.start as i64),
                 bin.symbol_name(b.start).map(|s| s.to_string()),
                 ret_reg,
-                clobber::callee(bin, b.start, res.clobbers).clobbers,
+                clobber::callee(bin, b.start, res.clobbers),
             );
             ips.resize(stmts.len(), b.start);
         } else {
@@ -655,7 +655,7 @@ fn divide_extended(
 }
 
 /// `return target(...)`: a jump out of the function.
-fn push_tail_call(out: &mut Vec<Stmt>, target: Expr, name: Option<String>, ret_reg: &str, clobbers: u64) {
+fn push_tail_call(out: &mut Vec<Stmt>, target: Expr, name: Option<String>, ret_reg: &str, callee: Callee) {
     out.push(Stmt::Call {
         target,
         name,
@@ -663,7 +663,8 @@ fn push_tail_call(out: &mut Vec<Stmt>, target: Expr, name: Option<String>, ret_r
         args: Vec::new(),
         also: Vec::new(),
         sp: None,
-        clobbers,
+        clobbers: callee.clobbers,
+        reads: callee.reads,
     });
     out.push(Stmt::Return(Some(Expr::reg(ret_reg))));
 }
@@ -710,6 +711,7 @@ fn push_string_op(ctx: &LiftCtx, m: Mnemonic, out: &mut Vec<Stmt>) {
         also: Vec::new(),
         sp: None,
         clobbers: 0,
+        reads: 0,
     });
     let bin = |op, l: Expr, r: Expr| Expr::Bin { op, l: Box::new(l), r: Box::new(r) };
     for p in if fill { vec![di] } else { vec![di, si] } {
@@ -1159,6 +1161,7 @@ fn lift_insn(
                 also: Vec::new(),
                 sp: ctx.state.sp,
                 clobbers: callee.clobbers,
+                reads: callee.reads,
             });
         }
         Ret => {
@@ -1170,7 +1173,7 @@ fn lift_insn(
                     out.push(Stmt::Goto(t));
                 } else {
                     let name = ctx.bin.symbol_name(t).map(|s| s.to_string());
-                    push_tail_call(out, Expr::Imm(t as i64), name, ret_reg, ctx.callee(t).clobbers);
+                    push_tail_call(out, Expr::Imm(t as i64), name, ret_reg, ctx.callee(t));
                 }
             } else if let Some(sw) = ctx.switches.get(&insn.ip()) {
                 out.push(Stmt::Switch {
@@ -1179,7 +1182,7 @@ fn lift_insn(
                 });
             } else if ctx.state.sp == Some(0) {
                 // With the frame torn down, an indirect jump is a tail call.
-                push_tail_call(out, call_target(ctx, insn).0, None, ret_reg, clobber::VOLATILE);
+                push_tail_call(out, call_target(ctx, insn).0, None, ret_reg, Callee::UNKNOWN);
             } else {
                 ctx.limitations
                     .borrow_mut()

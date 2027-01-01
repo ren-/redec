@@ -200,6 +200,8 @@ pub enum Stmt {
         sp: Option<i64>,
         /// Volatile registers the callee may change, as a [`crate::clobber::Set`].
         clobbers: u64,
+        /// Argument registers the callee reads, as [`crate::clobber::Callee::reads`].
+        reads: u8,
     },
     /// if (cond) goto target;
     Branch { cond: Expr, target: u64 },

@@ -48,12 +48,16 @@ pub fn reg_bit(r: Register) -> Set {
 pub struct Callee {
     /// Volatile registers it may change.
     pub clobbers: Set,
+    /// Argument registers it reads before writing them: bits 0..4 for rcx rdx
+    /// r8 r9, 4..8 for xmm0 to xmm3. Empty when none was found.
+    pub reads: u8,
     pub cookie_check: bool,
 }
 
 impl Callee {
     pub const UNKNOWN: Callee = Callee {
         clobbers: VOLATILE,
+        reads: 0,
         cookie_check: false,
     };
 }
@@ -77,6 +81,7 @@ pub fn callee(bin: &Binary, va: u64, cache: Option<&ClobberCache>) -> Callee {
         } else {
             explore(bin, va, 0, &mut budget, cache).unwrap_or(VOLATILE)
         },
+        reads: reads(bin, va, 0, &mut { MAX_INSNS }),
         cookie_check,
     };
     if let Some(mut map) = cache.and_then(|c| c.0.write().ok()) {
@@ -187,4 +192,69 @@ fn explore(
     }
     // Nothing is known about code that only ever stops.
     returns.then_some(written & VOLATILE)
+}
+
+/// Argument registers in the order of [`Callee::reads`].
+const ARGS: [Set; 8] = [gpr(1), gpr(2), gpr(8), gpr(9), xmm(0), xmm(1), xmm(2), xmm(3)];
+
+/// Argument registers that some path from `va` reads before it writes them.
+fn reads(bin: &Binary, va: u64, depth: usize, budget: &mut usize) -> u8 {
+    let bits = |set: Set| ARGS.iter().enumerate().fold(0u8, |m, (k, r)| m | ((set & r != 0) as u8) << k);
+    let mut factory = InstructionInfoFactory::new();
+    let mut insn = Instruction::default();
+    let mut found = 0u8;
+    // Where a path started, with the registers already written there.
+    let mut seen: Vec<(u64, u8)> = Vec::new();
+    let mut work = vec![(va, 0u8)];
+    while let Some((start, mut written)) = work.pop() {
+        if seen.iter().any(|s| s.0 == start && s.1 & !written == 0) {
+            continue;
+        }
+        seen.push((start, written));
+        let Some(bytes) = bin.bytes_at(start, 1024) else {
+            continue;
+        };
+        let mut dec = Decoder::with_ip(64, bytes, start, DecoderOptions::NONE);
+        while *budget > 0 && dec.can_decode() && found | written != 0xff {
+            *budget -= 1;
+            dec.decode_out(&mut insn);
+            if insn.is_invalid() {
+                break;
+            }
+            // `push rcx` only makes room on the stack.
+            if insn.mnemonic() != Mnemonic::Push {
+                let (mut r, mut w) = (0, 0);
+                for u in factory.info(&insn).used_registers() {
+                    let bit = bits(reg_bit(u.register()));
+                    match u.access() {
+                        OpAccess::Read | OpAccess::CondRead => r |= bit,
+                        OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
+                            r |= bit;
+                            w |= bit;
+                        }
+                        OpAccess::Write => w |= bit,
+                        _ => {}
+                    }
+                }
+                found |= r & !written;
+                written |= w;
+            }
+            match insn.flow_control() {
+                FlowControl::Next => {}
+                FlowControl::ConditionalBranch => work.push((insn.near_branch_target(), written)),
+                FlowControl::UnconditionalBranch => {
+                    work.push((insn.near_branch_target(), written));
+                    break;
+                }
+                FlowControl::Call => {
+                    if depth < MAX_DEPTH && is_imm(insn.op0_kind()) {
+                        found |= reads(bin, insn.near_branch_target(), depth + 1, budget) & !written;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    found
 }
