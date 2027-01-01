@@ -38,9 +38,15 @@ enum Cmd {
     Imports { binary: PathBuf },
     /// Search for a numeric value as a 32-bit and 64-bit LE immediate.
     Constants { binary: PathBuf, value: String },
-    /// Code references to an address.
-    Xref { binary: PathBuf, target: String },
-    /// Functions that call a function.
+    /// Everything that refers to an address: code, pointers in data, the
+    /// exception table, jump tables.
+    Xref {
+        binary: PathBuf,
+        target: String,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    /// Functions that call a function or jump to it.
     Callers { binary: PathBuf, target: String },
     /// Functions called by a function.
     Callees { binary: PathBuf, target: String },
@@ -144,7 +150,7 @@ fn main() -> Result<()> {
         Cmd::Imports { binary } => imports(&binary),
         Cmd::Ue { binary, class, out, json } => ue(&binary, class, out, json),
         Cmd::Constants { binary, value } => constants(&binary, &value),
-        Cmd::Xref { binary, target } => xref(&binary, &target),
+        Cmd::Xref { binary, target, limit } => xref(&binary, &target, limit),
         Cmd::Callers { binary, target } => callers(&binary, &target),
         Cmd::Callees { binary, target } => callees(&binary, &target),
         Cmd::Audit { binary, json } => audit(&binary, json),
@@ -278,19 +284,16 @@ fn strings(binary: &PathBuf, limit: usize) -> Result<()> {
     Ok(())
 }
 
-fn xref(binary: &PathBuf, target: &str) -> Result<()> {
+fn xref(binary: &PathBuf, target: &str, limit: usize) -> Result<()> {
     let p = Program::load(binary)?;
     let va = resolve(&p, target)?;
-    let refs = p.xref.refs_to(va);
+    let refs = p.references(va);
     println!("{} references to {:#x}:", refs.len(), va);
-    for (src, kind) in refs.iter().take(200) {
-        let k = match kind {
-            0 => "data",
-            1 => "jump",
-            2 => "call",
-            _ => "?",
-        };
-        println!("  {:#012x}  {}  (in {})", src, k, p.name_of(enclosing(&p, *src)));
+    for r in refs.iter().take(limit) {
+        println!("  {}", p.reference_text(r, va));
+    }
+    if refs.len() > limit {
+        println!("  {} more", refs.len() - limit);
     }
     Ok(())
 }
@@ -420,10 +423,10 @@ fn enclosing_func(p: &Program, addr: u64) -> Option<u64> {
 fn callers(binary: &PathBuf, target: &str) -> Result<()> {
     let p = Program::load(binary)?;
     let va = resolve(&p, target)?;
-    let c = p.callers(va);
+    let c = p.callers_with(va);
     println!("{} callers of {}:", c.len(), p.name_of(va));
-    for caller in c {
-        println!("  {:#012x}  {}", caller, p.name_of(caller));
+    for (caller, how) in c {
+        println!("  {:#012x}  {}  {}", caller, p.name_of(caller), how.text());
     }
     Ok(())
 }
@@ -438,10 +441,6 @@ fn callees(binary: &PathBuf, target: &str) -> Result<()> {
         println!("  {:#012x}  {}", callee, p.name_of(callee));
     }
     Ok(())
-}
-
-fn enclosing(p: &Program, addr: u64) -> u64 {
-    enclosing_func(p, addr).unwrap_or(addr)
 }
 
 fn audit(binary: &PathBuf, json: Option<PathBuf>) -> Result<()> {

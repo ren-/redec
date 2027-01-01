@@ -4,6 +4,7 @@
 //! decompile reuses all of it.
 
 use crate::clobber::ClobberCache;
+use crate::disasm::Flow;
 use crate::func::{self, FuncSource, Function};
 use crate::loader::Binary;
 use crate::resolve::Resolver;
@@ -11,6 +12,7 @@ use crate::strings::StringTable;
 use crate::xref::XrefIndex;
 use crate::{decompile_function, DecompileAllStats, DecompiledFunction};
 use anyhow::{Context, Result};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -31,6 +33,10 @@ impl Program {
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Program> {
         let p = path.as_ref();
         let bin = Binary::load(p).with_context(|| format!("loading {}", p.display()))?;
+        Ok(Program::from_binary(bin))
+    }
+
+    pub fn from_binary(bin: Binary) -> Program {
         let strings = StringTable::build(&bin);
         let xref = XrefIndex::build(&bin);
         let protector = func::protector_ranges(&bin);
@@ -69,7 +75,7 @@ impl Program {
             .collect();
         chunks.sort_unstable();
 
-        Ok(Program {
+        Program {
             bin,
             strings,
             names,
@@ -77,7 +83,7 @@ impl Program {
             funcs,
             chunks,
             clobbers: ClobberCache::default(),
-        })
+        }
     }
 
     pub fn resolver(&self) -> Resolver<'_> {
@@ -133,30 +139,22 @@ impl Program {
         )
     }
 
-    /// Functions that call into `va`.
+    /// Functions that call `va` or leave through a jump to it.
     pub fn callers(&self, va: u64) -> Vec<u64> {
-        let mut set = BTreeSet::new();
-        for (src, kind) in self.xref.refs_to(va) {
-            if kind == 2 {
-                let f = self.enclosing(src);
-                if f != 0 {
-                    set.insert(f);
-                }
-            }
-        }
-        set.into_iter().collect()
+        self.callers_with(va).into_keys().collect()
     }
 
-    /// Direct call targets inside function `f`.
+    /// Functions `f` calls directly or leaves to with a jump.
     pub fn callees(&self, f: &Function) -> Vec<u64> {
+        let graph = crate::cfg::build_fast(&self.bin, f);
+        let inside: std::collections::HashSet<u64> = graph.blocks.iter().map(|b| b.start).collect();
         let mut set = BTreeSet::new();
-        for i in 0..self.xref.src.len() {
-            if self.xref.kind[i] == 2 {
-                let src = self.xref.src[i];
-                if f.contains(src) {
-                    set.insert(self.xref.dst[i]);
-                }
-            }
+        for i in graph.blocks.iter().flat_map(|b| &b.insns) {
+            match (i.flow, i.target) {
+                (Flow::Call, Some(t)) => set.insert(t),
+                (Flow::Jump | Flow::CondJump, Some(t)) if !inside.contains(&t) => set.insert(t),
+                _ => false,
+            };
         }
         set.into_iter().collect()
     }
@@ -178,15 +176,75 @@ impl Program {
         (addr < end).then_some(owner)
     }
 
-    /// Start address of the function containing `addr` (nearest preceding), or 0.
+    /// Start address of the function containing `addr`, or 0. Code outside
+    /// every known function belongs to whatever piece of the gap it sits in.
     pub fn enclosing(&self, addr: u64) -> u64 {
-        if let Some(owner) = self.containing(addr) {
-            return owner;
+        self.owner(addr).unwrap_or(0)
+    }
+
+    pub fn owner(&self, addr: u64) -> Option<u64> {
+        let known = self.containing(addr);
+        // Only the exception table says where a function ends; any other end is
+        // the start of the next known one, with code nobody refers to between.
+        let sure = self.bin.pdata.partition_point(|p| p.0 <= addr);
+        if sure > 0 && addr < self.bin.pdata[sure - 1].1 {
+            return known;
         }
-        let i = self.funcs.partition_point(|f| f.va <= addr);
-        if i == 0 {
-            return 0;
+        let start = self.gap_start(addr).or(known)?;
+        if Some(start) == known {
+            return known;
         }
-        self.funcs[i - 1].va
+        // The cold part of a function: only jumps of that function lead here.
+        let mut owners = self.xref.refs_to(start).into_iter().map(|(src, kind)| (self.containing(src), kind));
+        match owners.next() {
+            Some((Some(f), 1)) if owners.all(|o| o == (Some(f), 1)) => Some(f),
+            _ => Some(start),
+        }
+    }
+
+    /// Where the code at `addr` starts, for code nothing else leads to: after
+    /// the last known function and every return or jump before `addr` that no
+    /// branch skips.
+    fn gap_start(&self, addr: u64) -> Option<u64> {
+        const LONGEST_GAP: u64 = 0x1_0000;
+        let i = self.chunks.partition_point(|&(s, _, _)| s <= addr);
+        let section = self.bin.section_at(addr).filter(|s| s.executable)?;
+        let from = match i {
+            0 => section.va,
+            _ if addr < self.chunks[i - 1].1 => self.chunks[i - 1].0,
+            _ => self.chunks[i - 1].1.max(section.va),
+        };
+        let to = self.chunks.get(i).map_or(u64::MAX, |c| c.0);
+        if addr - from > LONGEST_GAP {
+            return None;
+        }
+        let bytes = self.bin.bytes_at(from, (addr - from) as usize + 15)?;
+        let mut dec = Decoder::with_ip(self.bin.arch.bitness(), bytes, from, DecoderOptions::NONE);
+        let mut start = None;
+        let mut reach = 0;
+        while dec.can_decode() && dec.ip() <= addr {
+            let insn = dec.decode();
+            if insn.is_invalid() || start.is_none() && matches!(insn.mnemonic(), Mnemonic::Int3 | Mnemonic::Nop) {
+                continue;
+            }
+            start.get_or_insert(insn.ip());
+            if insn.op0_kind() == OpKind::NearBranch64 && insn.flow_control() != FlowControl::Call {
+                let t = insn.near_branch_target();
+                // A branch out of the gap leaves the function.
+                if t < to {
+                    reach = reach.max(t);
+                }
+            }
+            let ends = match insn.flow_control() {
+                FlowControl::Return | FlowControl::UnconditionalBranch => true,
+                // Without padding behind it, a jump table.
+                FlowControl::IndirectBranch => bytes.get((insn.next_ip() - from) as usize) == Some(&0xcc),
+                _ => insn.mnemonic() == Mnemonic::Int3,
+            };
+            if ends && reach <= insn.ip() && insn.next_ip() <= addr {
+                start = None;
+            }
+        }
+        start
     }
 }

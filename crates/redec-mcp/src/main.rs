@@ -76,7 +76,7 @@ fn tool_list() -> Value {
         },
         {
             "name": "redec_xref",
-            "description": "List code references to an address.",
+            "description": "Everything that refers to an address: calls, jumps, reads and writes of a global, pointers stored in data, the exception table, jump tables.",
             "inputSchema": { "type": "object", "properties": { "path": path, "target": target }, "required": ["path", "target"] }
         },
         {
@@ -86,7 +86,7 @@ fn tool_list() -> Value {
         },
         {
             "name": "redec_callers",
-            "description": "Functions that call a given function.",
+            "description": "Functions that call a given function or leave through a jump to it.",
             "inputSchema": { "type": "object", "properties": { "path": path, "target": target }, "required": ["path", "target"] }
         },
         {
@@ -138,10 +138,10 @@ fn handle_call(id: Option<Value>, req: &Value, cache: &mut HashMap<String, Progr
         }
         "redec_callers" => match resolve(prog, arg_target(&args)) {
             Some(va) => {
-                let c = prog.callers(va);
+                let c = prog.callers_with(va);
                 let mut s = format!("{} callers of {}:\n", c.len(), prog.name_of(va));
-                for v in c {
-                    s.push_str(&format!("{:#x}\t{}\n", v, prog.name_of(v)));
+                for (v, how) in c {
+                    s.push_str(&format!("{:#x}\t{}\t{}\n", v, prog.name_of(v), how.text()));
                 }
                 s
             }
@@ -224,16 +224,15 @@ fn disasm_text(prog: &Program, va: u64) -> String {
 }
 
 fn xref_text(prog: &Program, va: u64) -> String {
-    let refs = prog.xref.refs_to(va);
+    const SHOWN: usize = 200;
+    let refs = prog.references(va);
     let mut s = format!("{} references to {:#x}\n", refs.len(), va);
-    for (src, kind) in refs.iter().take(200) {
-        let k = match kind {
-            0 => "data",
-            1 => "jump",
-            2 => "call",
-            _ => "?",
-        };
-        s.push_str(&format!("{:#x}\t{}\n", src, k));
+    for r in refs.iter().take(SHOWN) {
+        s.push_str(&prog.reference_text(r, va));
+        s.push('\n');
+    }
+    if refs.len() > SHOWN {
+        s.push_str(&format!("{} more\n", refs.len() - SHOWN));
     }
     s
 }

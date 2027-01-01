@@ -617,3 +617,58 @@ fn field_of_another_size_is_spelled_out() {
     assert_has(&c, "rcx->field_8;");
     assert_has(&c, "*(uint8_t*)((rcx + 8)) = 1;");
 }
+
+// ---------------------------------------------------------------------------
+// References
+// ---------------------------------------------------------------------------
+
+/// Jumps that leave a function, pointers in data, the exception table, a table
+/// read through the image base: all lead somewhere.
+#[test]
+fn references_cover_jumps_pointers_and_tables() {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    use redec_core::refs::How;
+    let (callee, global, table) = (TEXT + 0x800, RDATA + 0x40, RDATA + 0x80);
+    let calls = assemble(&[
+        Instruction::with2(Code::Sub_rm64_imm8, RSP, 0x28).unwrap(),
+        Instruction::with_branch(Code::Call_rel32_64, callee).unwrap(),
+        Instruction::with2(Code::Mov_rm32_r32, MemoryOperand::with_base_displ(RIP, global as i64), EAX).unwrap(),
+        Instruction::with2(Code::Add_rm64_imm8, RSP, 0x28).unwrap(),
+        Instruction::with(Code::Retnq),
+    ]);
+    let jumps = iced_x86::BlockEncoder::encode(
+        64,
+        iced_x86::InstructionBlock::new(
+            &[
+                Instruction::with2(Code::Movups_xmm_xmmm128, XMM0, MemoryOperand::with_base_displ(RIP, global as i64 - 8)).unwrap(),
+                Instruction::with2(Code::Lea_r64_m, RDX, MemoryOperand::with_base_displ(RIP, BASE as i64)).unwrap(),
+                Instruction::with2(
+                    Code::Mov_r64_rm64,
+                    RAX,
+                    MemoryOperand::new(RDX, RCX, 8, (table - BASE) as i64, 8, false, iced_x86::Register::None),
+                )
+                .unwrap(),
+                Instruction::with_branch(Code::Jmp_rel32_64, callee).unwrap(),
+            ],
+            TEXT + 0x400,
+        ),
+        iced_x86::BlockEncoderOptions::NONE,
+    )
+    .unwrap()
+    .code_buffer;
+    let mut rdata = vec![0u8; 0x100];
+    rdata[0x10..0x18].copy_from_slice(&callee.to_le_bytes());
+    let bin = image(&[(TEXT, &calls), (TEXT + 0x400, &jumps), (callee, &[0xc3])], &rdata, &[]);
+    let p = redec_core::Program::from_binary(bin);
+
+    let how = |va: u64| p.references(va).iter().map(|r| (r.how, r.func)).collect::<Vec<_>>();
+    let (a, b) = (Some(TEXT), Some(TEXT + 0x400));
+    assert_eq!(
+        how(callee),
+        [(How::Call, a), (How::TailJump, b), (How::ExceptionTable, Some(callee)), (How::Pointer, Option::None)]
+    );
+    assert_eq!(p.callers(callee), [TEXT, TEXT + 0x400]);
+    assert_eq!(p.callees(&p.find_function(TEXT + 0x400)), [callee]);
+    assert_eq!(how(global), [(How::Write, a), (How::Read, b)]);
+    assert_eq!(how(table), [(How::Read, b)]);
+}

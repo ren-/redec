@@ -47,6 +47,7 @@ pub fn image(code: &[(u64, &[u8])], rdata: &[u8], roots: &[(u64, u64)]) -> Binar
         symbols: Vec::new(),
         pdata,
         imports: Vec::new(),
+        handlers: Vec::new(),
         chunk_roots: roots.iter().copied().collect::<HashMap<_, _>>(),
         noreturn_slots: HashSet::new(),
         guard_dispatch: Vec::new(),

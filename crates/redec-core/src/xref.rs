@@ -7,7 +7,7 @@ use std::time::Instant;
 /// executable sections (iced-x86). Entries are sorted by destination for fast
 /// "who references X" lookups.
 ///
-/// `kind`: 0 = RIP-relative data reference, 1 = jump/branch, 2 = call.
+/// `kind`: 0 = memory operand or address, 1 = jump/branch, 2 = call.
 pub struct XrefIndex {
     pub src: Vec<u64>,
     pub dst: Vec<u64>,
@@ -23,6 +23,9 @@ pub struct XrefStats {
     pub insns_per_sec: f64,
 }
 
+/// How far a register is trusted to still hold the image base.
+const IMAGE_BASE_REACH: u64 = 0x4000;
+
 struct Work<'a> {
     data: &'a [u8],
     ip: u64,
@@ -31,7 +34,7 @@ struct Work<'a> {
 
 impl XrefIndex {
     pub fn build(bin: &Binary) -> XrefIndex {
-        use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
+        use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
         let bitness = bin.arch.bitness();
         let chunk: usize = 1 << 20; // 1 MiB per task
@@ -53,12 +56,18 @@ impl XrefIndex {
             }
         }
 
+        // Tables are read as [image base + index * size + offset].
+        let image_end = bin.sections.iter().map(|s| s.va + s.size).max().unwrap_or(0);
+        let first = bin.sections.iter().map(|s| s.va).min().unwrap_or(0);
+
         let t0 = Instant::now();
         let partials: Vec<(Vec<(u64, u64, u8)>, u64)> = work
             .par_iter()
             .map(|w| {
                 let mut out: Vec<(u64, u64, u8)> = Vec::new();
                 let mut count: u64 = 0;
+                // Where each register was last set to the image base.
+                let mut based = [0u64; 16];
                 let mut dec = Decoder::with_ip(bitness, w.data, w.ip, DecoderOptions::NONE);
                 let mut insn = Instruction::default();
                 while dec.can_decode() {
@@ -72,7 +81,24 @@ impl XrefIndex {
                         continue;
                     }
                     if insn.is_ip_rel_memory_operand() {
-                        out.push((ip, insn.ip_rel_memory_address(), 0));
+                        let target = insn.ip_rel_memory_address();
+                        out.push((ip, target, 0));
+                        if target == bin.image_base && insn.mnemonic() == Mnemonic::Lea {
+                            based[insn.op0_register().full_register().number() & 15] = ip;
+                        }
+                    } else if insn.memory_displ_size() >= 4 {
+                        let target = bin.image_base.wrapping_add(insn.memory_displacement64());
+                        let holds_base = |r: Register| {
+                            r.is_gpr64() && {
+                                let at = based[r.number() & 15];
+                                at != 0 && ip - at < IMAGE_BASE_REACH
+                            }
+                        };
+                        if (first..image_end).contains(&target)
+                            && (holds_base(insn.memory_base()) || holds_base(insn.memory_index()))
+                        {
+                            out.push((ip, target, 0));
+                        }
                     }
                     match insn.op0_kind() {
                         OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
@@ -132,6 +158,13 @@ impl XrefIndex {
         let lo = self.dst.partition_point(|&d| d < target);
         let hi = self.dst.partition_point(|&d| d <= target);
         (lo..hi).map(|i| (self.src[i], self.kind[i])).collect()
+    }
+
+    /// References to addresses in `from..=to`: (destination, source, kind).
+    pub fn refs_between(&self, from: u64, to: u64) -> impl Iterator<Item = (u64, u64, u8)> + '_ {
+        let lo = self.dst.partition_point(|&d| d < from);
+        let hi = self.dst.partition_point(|&d| d <= to);
+        (lo..hi).map(|i| (self.dst[i], self.src[i], self.kind[i]))
     }
 
     pub fn ref_count(&self, target: u64) -> usize {

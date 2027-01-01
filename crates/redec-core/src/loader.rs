@@ -155,6 +155,8 @@ pub struct Binary {
     pub imports: Vec<Import>,
     /// Chained .pdata entries: tail chunk start VA -> owning function start VA.
     pub chunk_roots: HashMap<u64, u64>,
+    /// (range start, exception handler) from the unwind data.
+    pub handlers: Vec<(u64, u64)>,
     /// IAT slots of imports that never return.
     pub noreturn_slots: HashSet<u64>,
     /// Slots of the control flow guard dispatchers: a call through one of them
@@ -212,6 +214,7 @@ impl Binary {
         let guard_dispatch = guard_dispatch_slots(arch, &data, &sections, image_base);
         let pdata = parse_pdata(&exceptions, image_base);
         let imports = parse_imports(arch, &data, image_base);
+        let handlers = parse_handlers(&exceptions, &sections, image_base);
         let chunk_roots = parse_chunk_roots(&exceptions, &sections, image_base);
         let noreturn_slots = imports
             .iter()
@@ -232,6 +235,7 @@ impl Binary {
             pdata,
             imports,
             chunk_roots,
+            handlers,
             noreturn_slots,
             guard_dispatch,
         })
@@ -347,6 +351,34 @@ fn parse_pdata(table: &[u8], image_base: u64) -> Vec<(u64, u64)> {
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// The handler each exception table entry names, if it names one.
+fn parse_handlers(table: &[u8], sections: &[Section], image_base: u64) -> Vec<(u64, u64)> {
+    const HANDLERS: u8 = 1 | 2;
+    let read = |rva: u32, len: usize| -> Option<&[u8]> {
+        let va = image_base + rva as u64;
+        let s = sections.iter().find(|s| va >= s.va && va < s.va + s.data.len() as u64)?;
+        let at = (va - s.va) as usize;
+        s.data.get(at..at + len)
+    };
+    let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    table
+        .chunks_exact(12)
+        .filter_map(|e| {
+            let (begin, unwind) = (word(e), word(&e[8..]));
+            if begin == 0 || unwind & 1 != 0 {
+                return None;
+            }
+            let h = read(unwind, 4)?;
+            if (h[0] >> 3) & HANDLERS == 0 {
+                return None;
+            }
+            let codes = (h[2] as u32 + 1) & !1;
+            let handler = word(read(unwind + 4 + codes * 2, 4)?);
+            Some((image_base + begin as u64, image_base + handler as u64))
+        })
+        .collect()
 }
 
 /// Map each chained .pdata entry to the function that owns it, following chains

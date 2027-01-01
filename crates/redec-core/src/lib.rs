@@ -21,6 +21,7 @@ pub mod ir;
 pub mod lift;
 pub mod loader;
 pub mod program;
+pub mod refs;
 pub mod resolve;
 pub mod stack;
 pub mod strings;
