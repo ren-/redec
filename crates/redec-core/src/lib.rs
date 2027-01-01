@@ -4,6 +4,7 @@
 //! structural analysis -> pseudo-C emission. Each stage is a plain module so the
 //! CLI, GUI and MCP front-ends all share one engine.
 
+pub mod account;
 pub mod arch;
 pub mod audit;
 pub mod bindiff;

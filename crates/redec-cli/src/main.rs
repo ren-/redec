@@ -51,6 +51,19 @@ enum Cmd {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+    /// Check that every live register or memory write in the code is in the C.
+    Account {
+        binary: PathBuf,
+        /// Only the functions at these addresses or symbols.
+        #[arg(long, value_delimiter = ',')]
+        functions: Vec<String>,
+        /// How many lost writes to list.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Write every lost write as JSON.
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
     /// Benchmark the parallel xref sweep.
     Bench { binary: PathBuf },
     /// Decompile every function in parallel; report throughput.
@@ -135,6 +148,7 @@ fn main() -> Result<()> {
         Cmd::Callers { binary, target } => callers(&binary, &target),
         Cmd::Callees { binary, target } => callees(&binary, &target),
         Cmd::Audit { binary, json } => audit(&binary, json),
+        Cmd::Account { binary, functions, limit, json } => account(&binary, &functions, limit, json),
         Cmd::Bench { binary } => bench(&binary),
         Cmd::DecompAll { binary, out } => decomp_all(&binary, out),
         Cmd::Dump { binary, out, names } => dump::dump(&binary, &out, names),
@@ -457,6 +471,44 @@ fn audit(binary: &PathBuf, json: Option<PathBuf>) -> Result<()> {
     }
     if !r.unresolved_examples.is_empty() {
         println!("unresolved e.g.      {}", hex(&r.unresolved_examples));
+    }
+    if let Some(path) = json {
+        std::fs::write(&path, serde_json::to_vec(&r)?)?;
+        println!("wrote {}", path.display());
+    }
+    Ok(())
+}
+
+fn account(binary: &PathBuf, targets: &[String], limit: usize, json: Option<PathBuf>) -> Result<()> {
+    use redec_core::account;
+    let p = Program::load(binary)?;
+    let r = if targets.is_empty() {
+        account::run(&p)
+    } else {
+        let mut r = account::AccountReport::default();
+        for t in targets {
+            let d = p.decompile(&p.find_function(resolve(&p, t)?));
+            r.losses.extend(account::check(&p.bin, &d, &mut r.stats));
+        }
+        r
+    };
+    let s = &r.stats;
+    println!("functions            {}", s.functions);
+    println!("instructions         {}", s.instructions);
+    println!("live writes          {}", s.live_writes);
+    println!("lost writes          {} in {} functions", s.lost_writes, s.functions_with_losses);
+    println!("dead writes left out {}", s.dead_writes);
+    println!("saves and restores   {}", s.saves_and_restores);
+    println!("time                 {:.2}s", s.seconds);
+    for l in r.losses.iter().take(limit) {
+        let why = match l.reason {
+            account::Reason::NotLifted => "no statement",
+            account::Reason::Removed => "removed",
+        };
+        println!("  {:#x}  {:<44} {} {}  (in {})", l.ip, l.text, l.what, why, p.name_of(l.function));
+    }
+    if r.losses.len() > limit {
+        println!("  ... {} more", r.losses.len() - limit);
     }
     if let Some(path) = json {
         std::fs::write(&path, serde_json::to_vec(&r)?)?;
