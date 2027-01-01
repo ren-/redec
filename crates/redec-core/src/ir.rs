@@ -105,6 +105,13 @@ pub enum Expr {
         a: Box<Expr>,
         b: Box<Expr>,
     },
+    /// A value function of its operands that C has no operator for, or a cast
+    /// (`name` is then the parenthesized type). `either(a, b)` means the code
+    /// does not say which of the two registers carries the value.
+    Func {
+        name: &'static str,
+        args: Vec<Expr>,
+    },
     /// A call used as a value (its return in rax/eax).
     Call {
         target: Box<Expr>,
@@ -117,6 +124,12 @@ pub enum Expr {
 impl Expr {
     pub fn reg(name: impl Into<String>) -> Expr {
         Expr::Reg(name.into())
+    }
+    pub fn func(name: &'static str, args: Vec<Expr>) -> Expr {
+        Expr::Func { name, args }
+    }
+    pub fn either(a: Expr, b: Expr) -> Expr {
+        Expr::func("either", vec![a, b])
     }
     pub fn boxed(self) -> Box<Expr> {
         Box::new(self)
@@ -146,6 +159,9 @@ pub enum Stmt {
         name: Option<String>,
         ret: Option<Expr>,
         args: Vec<Expr>,
+        /// Argument registers written before the call that are not in `args`,
+        /// because the value has another use and the slot another register.
+        also: Vec<&'static str>,
         /// Stack pointer at the call, relative to function entry, when known.
         sp: Option<i64>,
     },

@@ -234,6 +234,55 @@ const NESTED_LOOP_EXIT: &[u8] = &[
     0xc0, 0x75, 0xf6, 0xeb, 0xef, 0x31, 0xc0, 0xc3,
 ];
 
+//     movss xmm0, [rcx+4]
+//     mulss xmm0, [rcx+8]
+//     ret
+const FLOAT_RETURN: &[u8] = &[
+    0xf3, 0x0f, 0x10, 0x41, 0x04, 0xf3, 0x0f, 0x59, 0x41, 0x08, 0xc3,
+];
+
+//     test edx, edx
+//     je other
+//     mov ecx, 8
+//     jmp go
+// other:
+//     mov ecx, 16
+// go:
+//     call 0x140001800
+//     ret
+const ARG_SET_IN_OTHER_BLOCKS: &[u8] = &[
+    0x85, 0xd2, 0x74, 0x07, 0xb9, 0x08, 0x00, 0x00, 0x00, 0xeb, 0x05, 0xb9, 0x10, 0x00, 0x00, 0x00,
+    0xe8, 0xeb, 0x07, 0x00, 0x00, 0xc3,
+];
+
+//     mov dl, 1
+//     call 0x140001800
+//     ret
+const BYTE_ARG: &[u8] = &[0xb2, 0x01, 0xe8, 0xf9, 0x07, 0x00, 0x00, 0xc3];
+
+//     mov ecx, 5
+//     movss xmm0, [rdx]
+//     call 0x140001800
+//     ret
+const INT_AND_FLOAT_IN_ONE_SLOT: &[u8] = &[
+    0xb9, 0x05, 0x00, 0x00, 0x00, 0xf3, 0x0f, 0x10, 0x02, 0xe8, 0xf2, 0x07, 0x00, 0x00, 0xc3,
+];
+
+//     mov edx, 7
+//     rep stosb
+//     call 0x140001800
+//     ret
+const ARG_SET_BEFORE_FILL: &[u8] = &[
+    0xba, 0x07, 0x00, 0x00, 0x00, 0xf3, 0xaa, 0xe8, 0xf4, 0x07, 0x00, 0x00, 0xc3,
+];
+
+//     call 0x140001800
+//     mulss xmm0, xmm1
+//     ret
+const FLOAT_CALL_RESULT: &[u8] = &[
+    0xe8, 0xfb, 0x07, 0x00, 0x00, 0xf3, 0x0f, 0x59, 0xc1, 0xc3,
+];
+
 use redec_core::func::{discover, Function};
 use redec_core::loader::{Binary, Section};
 use redec_core::{decompile_function, Arch, DecompiledFunction, Resolver};
@@ -464,4 +513,44 @@ fn nested_loop_exit_places_every_block() {
     let d = decompile(NESTED_LOOP_EXIT);
     assert!(d.limitations.is_empty(), "{:?}", d.limitations);
     assert_has(&d.structured_c, "return 0;");
+}
+
+#[test]
+fn float_return_value_is_kept() {
+    let c = decompile(FLOAT_RETURN).structured_c;
+    assert_has(&c, "float sub_140001000(");
+    assert_has(&c, "return (rcx->field_4 * rcx->field_8);");
+}
+
+#[test]
+fn argument_set_in_earlier_blocks_is_kept() {
+    let c = decompile(ARG_SET_IN_OTHER_BLOCKS).structured_c;
+    assert_has(&c, "rcx = 8;");
+    assert_has(&c, "rcx = 16;");
+    assert_has(&c, "sub_140001800(rcx)");
+}
+
+#[test]
+fn argument_written_through_a_low_byte_is_kept() {
+    let c = decompile(BYTE_ARG).structured_c;
+    assert_has(&c, "sub_140001800(rcx, 1)");
+}
+
+#[test]
+fn doubtful_argument_slot_names_both_registers() {
+    let c = decompile(INT_AND_FLOAT_IN_ONE_SLOT).structured_c;
+    assert_has(&c, "sub_140001800(either(5, ");
+}
+
+#[test]
+fn inline_fill_does_not_end_the_argument_list() {
+    let c = decompile(ARG_SET_BEFORE_FILL).structured_c;
+    assert_has(&c, "sub_140001800(0, 7)");
+}
+
+#[test]
+fn float_result_of_a_call_is_named() {
+    let c = decompile(FLOAT_CALL_RESULT).structured_c;
+    assert_has(&c, "xmm0 = sub_140001800(");
+    assert_has(&c, "return (xmm0 * xmm1);");
 }

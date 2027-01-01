@@ -94,6 +94,7 @@ pub fn stmt_c(s: &Stmt) -> String {
             ret,
             target,
             args,
+            also,
             ..
         } => {
             let callee = match name {
@@ -104,9 +105,14 @@ pub fn stmt_c(s: &Stmt) -> String {
                 },
             };
             let arglist = args.iter().map(expr_c).collect::<Vec<_>>().join(", ");
+            let note = if also.is_empty() {
+                String::new()
+            } else {
+                format!("  /* {} also set */", also.join(", "))
+            };
             match ret {
-                Some(r) => format!("{} = {}({});", expr_c(r), callee, arglist),
-                None => format!("{}({});", callee, arglist),
+                Some(r) => format!("{} = {}({});{}", expr_c(r), callee, arglist, note),
+                None => format!("{}({});{}", callee, arglist, note),
             }
         }
         Stmt::Branch { cond, target } => {
@@ -154,6 +160,10 @@ pub fn expr_c(e: &Expr) -> String {
         Expr::Ternary { cond, a, b } => {
             format!("({} ? {} : {})", expr_c(cond), expr_c(a), expr_c(b))
         }
+        Expr::Func { name, args } => match args.as_slice() {
+            [one] if name.starts_with('(') => format!("{}({})", name, expr_c(one)),
+            _ => format!("{}({})", name, args.iter().map(expr_c).collect::<Vec<_>>().join(", ")),
+        },
         Expr::Call { target, name } => match name {
             Some(n) => format!("{}()", n),
             None => format!("{}()", expr_c(target)),

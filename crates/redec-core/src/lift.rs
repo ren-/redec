@@ -31,7 +31,57 @@ const ALL_GPRS: [&str; 15] = [
 pub struct LiftedBlock {
     pub start: u64,
     pub stmts: Vec<Stmt>,
+    /// The instruction each statement came from, parallel to `stmts`.
+    #[serde(skip)]
+    pub ips: Vec<u64>,
     pub succ: Vec<u64>,
+}
+
+impl LiftedBlock {
+    /// Keep the statements `keep` accepts, with their instruction addresses.
+    pub fn retain(&mut self, mut keep: impl FnMut(&Stmt, u64) -> bool) {
+        let ips = &self.ips;
+        let mut i = 0;
+        let kept: Vec<bool> = self
+            .stmts
+            .iter()
+            .map(|s| {
+                i += 1;
+                keep(s, ips[i - 1])
+            })
+            .collect();
+        let mut i = 0;
+        self.stmts.retain(|_| {
+            i += 1;
+            kept[i - 1]
+        });
+        let mut i = 0;
+        self.ips.retain(|_| {
+            i += 1;
+            kept[i - 1]
+        });
+    }
+}
+
+/// A statement the cleanup removed without printing its value anywhere.
+#[derive(Clone, Debug)]
+pub struct Dropped {
+    pub ip: u64,
+    /// The register it wrote (or saved), canonical.
+    pub reg: String,
+    /// Part of a callee-saved register's save and restore.
+    pub saved: bool,
+}
+
+/// Which register carries the return value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum RetKind {
+    #[default]
+    Void,
+    Int,
+    Float,
+    /// Both rax and xmm0 hold a value nothing else uses.
+    Either,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -40,6 +90,13 @@ pub struct LiftedFunction {
     pub blocks: Vec<LiftedBlock>,
     /// Convention registers live at entry (filled in by dataflow).
     pub params: Vec<String>,
+    pub ret: RetKind,
+    /// (from, to): the value computed at `from` was moved into the statement of
+    /// the instruction at `to`.
+    #[serde(skip)]
+    pub moved: Vec<(u64, u64)>,
+    #[serde(skip)]
+    pub dropped: Vec<Dropped>,
     /// What could not be determined for this function.
     pub limitations: Vec<String>,
 }
@@ -72,6 +129,12 @@ impl LiftCtx<'_> {
                 continue;
             }
             let Some(name) = reg_name(r) else { continue };
+            // An 8- or 16-bit write keeps the rest of the register.
+            if (raw.is_gpr8() || raw.is_gpr16())
+                && matches!(u.access(), OpAccess::Write | OpAccess::CondWrite)
+            {
+                uses.push(name.clone());
+            }
             match u.access() {
                 OpAccess::Read | OpAccess::CondRead => uses.push(name),
                 OpAccess::Write => defs.push(name),
@@ -128,6 +191,7 @@ pub fn lift_function(bin: &Binary, graph: &Cfg, res: &Resolver) -> LiftedFunctio
 
     for b in &graph.blocks {
         let mut stmts = Vec::new();
+        let mut ips: Vec<u64> = Vec::new();
         let mut flags: Option<Flags> = None;
 
         if b.insns.is_empty() {
@@ -138,6 +202,7 @@ pub fn lift_function(bin: &Binary, graph: &Cfg, res: &Resolver) -> LiftedFunctio
                 bin.symbol_name(b.start).map(|s| s.to_string()),
                 ret_reg,
             );
+            ips.resize(stmts.len(), b.start);
         } else {
             let len = (b.end - b.start) as usize;
             let Some(bytes) = bin.bytes_at(b.start, len) else {
@@ -161,6 +226,7 @@ pub fn lift_function(bin: &Binary, graph: &Cfg, res: &Resolver) -> LiftedFunctio
                 let before = stmts.len();
                 lift_insn(&ctx, &insn, ret_reg, &mut stmts, &mut flags);
                 update_flags(&ctx, &insn, &stmts[before..], &mut flags);
+                ips.resize(stmts.len(), insn.ip());
                 let LiftCtx { state, factory, .. } = &mut ctx;
                 state.step(&insn, factory.get_mut());
             }
@@ -173,6 +239,7 @@ pub fn lift_function(bin: &Binary, graph: &Cfg, res: &Resolver) -> LiftedFunctio
         blocks.push(LiftedBlock {
             start: b.start,
             stmts,
+            ips,
             succ: b.succ.clone(),
         });
     }
@@ -184,6 +251,9 @@ pub fn lift_function(bin: &Binary, graph: &Cfg, res: &Resolver) -> LiftedFunctio
         va: graph.func_va,
         blocks,
         params: Vec::new(),
+        ret: RetKind::Int,
+        moved: Vec::new(),
+        dropped: Vec::new(),
         limitations,
     }
 }
@@ -283,9 +353,60 @@ fn push_tail_call(out: &mut Vec<Stmt>, target: Expr, name: Option<String>, ret_r
         name,
         ret: Some(Expr::reg(ret_reg)),
         args: Vec::new(),
+        also: Vec::new(),
         sp: None,
     });
     out.push(Stmt::Return(Some(Expr::reg(ret_reg))));
+}
+
+fn is_sse_movsd(insn: &Instruction) -> bool {
+    insn.mnemonic() == Mnemonic::Movsd && (0..insn.op_count()).any(|i| {
+        insn.op_kind(i) == OpKind::Register && insn.op_register(i).is_vector_register()
+    })
+}
+
+/// `rep stos` / `rep movs`: the fill or copy, then what it leaves in the
+/// registers (the direction flag is clear under the ABI).
+fn push_string_op(ctx: &LiftCtx, m: Mnemonic, out: &mut Vec<Stmt>) {
+    use Mnemonic::*;
+    let (name, size) = match m {
+        Stosb => ("memset", 1),
+        Stosw => ("__stosw", 2),
+        Stosd => ("__stosd", 4),
+        Stosq => ("__stosq", 8),
+        Movsb => ("memcpy", 1),
+        Movsw => ("__movsw", 2),
+        Movsd => ("__movsd", 4),
+        _ => ("__movsq", 8),
+    };
+    let wide = ctx.bin.arch.pointer_size() == 8;
+    let reg = |r64: &str, r32: &str| Expr::reg(if wide { r64 } else { r32 });
+    let (di, si, cx) = (reg("rdi", "edi"), reg("rsi", "esi"), reg("rcx", "ecx"));
+    let fill = matches!(m, Stosb | Stosw | Stosd | Stosq);
+    let src = if fill {
+        Expr::reg(match size {
+            1 => "al",
+            2 => "ax",
+            4 => "eax",
+            _ => "rax",
+        })
+    } else {
+        si.clone()
+    };
+    out.push(Stmt::Call {
+        target: di.clone(),
+        name: Some(name.into()),
+        ret: None,
+        args: vec![di.clone(), src, cx.clone()],
+        also: Vec::new(),
+        sp: None,
+    });
+    let bin = |op, l: Expr, r: Expr| Expr::Bin { op, l: Box::new(l), r: Box::new(r) };
+    for p in if fill { vec![di] } else { vec![di, si] } {
+        let bytes = if size == 1 { cx.clone() } else { bin(BinOp::Mul, cx.clone(), Expr::Imm(size)) };
+        out.push(Stmt::Assign { dst: p.clone(), src: bin(BinOp::Add, p, bytes) });
+    }
+    out.push(Stmt::Assign { dst: cx, src: Expr::Imm(0) });
 }
 
 /// One-operand mul/imul: rdx:rax = rax * src.
@@ -393,6 +514,7 @@ fn resolve_expr(e: &mut Expr, res: &Resolver) {
             resolve_expr(a, res);
             resolve_expr(b, res);
         }
+        Expr::Func { args, .. } => args.iter_mut().for_each(|a| resolve_expr(a, res)),
         _ => {}
     }
 }
@@ -420,24 +542,12 @@ fn lift_insn(
     // `movsd` doesn't collide with the SSE scalar-double `movsd`.
     if insn.has_rep_prefix() || insn.has_repe_prefix() || insn.has_repne_prefix() {
         match m {
-            Stosb | Stosw | Stosd | Stosq => {
-                out.push(Stmt::Call {
-                    target: Expr::reg("rdi"),
-                    name: Some("memset".into()),
-                    ret: None,
-                    args: vec![Expr::reg("rdi"), Expr::reg("rax"), Expr::reg("rcx")],
-                    sp: None,
-                });
+            Stosb | Stosw | Stosd | Stosq if insn.has_rep_prefix() => {
+                push_string_op(ctx, m, out);
                 return;
             }
-            Movsb | Movsw | Movsd | Movsq => {
-                out.push(Stmt::Call {
-                    target: Expr::reg("rdi"),
-                    name: Some("memcpy".into()),
-                    ret: None,
-                    args: vec![Expr::reg("rdi"), Expr::reg("rsi"), Expr::reg("rcx")],
-                    sp: None,
-                });
+            Movsb | Movsw | Movsd | Movsq if insn.has_rep_prefix() && !is_sse_movsd(insn) => {
+                push_string_op(ctx, m, out);
                 return;
             }
             _ => {}
@@ -683,6 +793,7 @@ fn lift_insn(
                 name,
                 ret: Some(Expr::reg(ret_reg)),
                 args: Vec::new(),
+                also: Vec::new(),
                 sp: ctx.state.sp,
             });
         }

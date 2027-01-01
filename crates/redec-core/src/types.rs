@@ -5,7 +5,7 @@
 
 use crate::dataflow::{canon, is_partial_reg};
 use crate::ir::{stack_name, BinOp, Expr, Stmt};
-use crate::lift::LiftedFunction;
+use crate::lift::{LiftedFunction, RetKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, PartialEq, Debug)]
@@ -159,10 +159,10 @@ pub fn analyze(func: &mut LiftedFunction) -> TypeInfo {
         .iter()
         .flat_map(|b| &b.stmts)
         .any(|s| matches!(s, Stmt::Return(Some(_))));
-    let ret = if returns_value {
-        var_ty.get("rax").cloned().unwrap_or(Ty::Int(8))
-    } else {
-        Ty::Void
+    let ret = match func.ret {
+        _ if !returns_value => Ty::Void,
+        RetKind::Float => var_ty.get("xmm0").cloned().unwrap_or(Ty::Float(4)),
+        _ => var_ty.get("rax").cloned().unwrap_or(Ty::Int(8)),
     };
 
     // Locals: everything else used, except the stack pointer and the params.
@@ -231,6 +231,7 @@ fn stmt_slots(s: &Stmt, out: &mut BTreeMap<i64, u8>) {
                 walk(a, note);
                 walk(b, note);
             }
+            Expr::Func { args, .. } => args.iter().for_each(|a| walk(a, note)),
             _ => {}
         }
     }
@@ -342,6 +343,9 @@ fn rewrite_fields_expr(e: &mut Expr, struct_regs: &BTreeSet<String>) {
             rewrite_fields_expr(cond, struct_regs);
             rewrite_fields_expr(a, struct_regs);
             rewrite_fields_expr(b, struct_regs);
+        }
+        Expr::Func { args, .. } => {
+            args.iter_mut().for_each(|a| rewrite_fields_expr(a, struct_regs))
         }
         _ => {}
     }
@@ -475,6 +479,7 @@ fn collect_expr(e: &Expr, ev: &mut HashMap<String, Evidence>) {
             collect_expr(a, ev);
             collect_expr(b, ev);
         }
+        Expr::Func { args, .. } => args.iter().for_each(|a| collect_expr(a, ev)),
         _ => {}
     }
 }
@@ -565,6 +570,7 @@ fn rename_expr(e: &mut Expr) {
             rename_expr(a);
             rename_expr(b);
         }
+        Expr::Func { args, .. } => args.iter_mut().for_each(rename_expr),
         _ => {}
     }
 }
@@ -586,17 +592,16 @@ fn reg_width(r: &str) -> u8 {
 
 // --- statement use/def (canonical) ---
 
-fn stmt_def(s: &Stmt) -> Option<String> {
+fn stmt_def(s: &Stmt) -> Vec<String> {
+    let mut out = Vec::new();
     match s {
         Stmt::Assign {
-            dst: Expr::Reg(r), ..
-        } => Some(canon_name(r)),
-        Stmt::Call {
-            ret: Some(Expr::Reg(r)),
-            ..
-        } => Some(canon_name(r)),
-        _ => None,
+            dst: dst @ Expr::Reg(_), ..
+        } => collect_reg_names(dst, &mut out),
+        Stmt::Call { ret: Some(r), .. } => collect_reg_names(r, &mut out),
+        _ => {}
     }
+    out
 }
 
 fn stmt_uses(s: &Stmt) -> Vec<String> {
@@ -644,6 +649,7 @@ fn collect_reg_names(e: &Expr, out: &mut Vec<String>) {
             collect_reg_names(a, out);
             collect_reg_names(b, out);
         }
+        Expr::Func { args, .. } => args.iter().for_each(|a| collect_reg_names(a, out)),
         _ => {}
     }
 }

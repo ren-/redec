@@ -5,18 +5,19 @@
 //! so output stays correct.
 
 use crate::ir::{Expr, Stmt};
-use crate::lift::LiftedFunction;
+use crate::lift::{Dropped, LiftedBlock, LiftedFunction, RetKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Integer-argument registers in the Windows x64 convention.
 const ARG_REGS: [&str; 4] = ["rcx", "rdx", "r8", "r9"];
 const FLOAT_ARG_REGS: [&str; 4] = ["xmm0", "xmm1", "xmm2", "xmm3"];
 const SAVED_REGS: [&str; 8] = ["rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"];
+const SAVED_XMM: [&str; 10] = [
+    "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+];
 const CALL_CLOBBERS: [&str; 13] = [
     "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
 ];
-/// Inline `rep` string operations only touch these.
-const STRING_OP_CLOBBERS: [&str; 3] = ["rcx", "rdi", "rsi"];
 /// First stack argument, relative to rsp at the call (after the shadow space).
 const FIRST_STACK_ARG: i64 = 0x20;
 /// How far propagation looks ahead, which keeps huge blocks linear.
@@ -78,15 +79,64 @@ impl Bits {
     }
 }
 
-pub fn optimize(func: &mut LiftedFunction) {
-    recover_args(func);
-    strip_saved_regs(func);
-    func.params = entry_params(func);
-    normalize_returns(func);
+/// Successor block indices. Control flow does not change during cleanup, so this
+/// is built once.
+struct Graph {
+    succ: Vec<Vec<usize>>,
+}
 
-    // Intern every register key the function uses, once; propagation and DCE
-    // only remove statements, so no new key appears across passes.
+impl Graph {
+    fn new(func: &LiftedFunction) -> Graph {
+        let at: HashMap<u64, usize> =
+            func.blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+        Graph {
+            succ: func
+                .blocks
+                .iter()
+                .map(|b| b.succ.iter().filter_map(|s| at.get(s).copied()).collect())
+                .collect(),
+        }
+    }
+
+    /// Forward fixpoint: the state at the start of every block, joined with OR.
+    /// `first` is the state at the function entry.
+    fn forward(&self, first: u32, step: &dyn Fn(usize, u32) -> u32) -> Vec<u32> {
+        let n = self.succ.len();
+        let mut input = vec![0u32; n];
+        let mut seen = vec![false; n];
+        if n == 0 {
+            return input;
+        }
+        input[0] = first;
+        let mut work: Vec<usize> = (0..n).rev().collect();
+        while let Some(i) = work.pop() {
+            seen[i] = true;
+            let out = step(i, input[i]);
+            for &t in &self.succ[i] {
+                let joined = input[t] | out;
+                if joined != input[t] {
+                    input[t] = joined;
+                    if seen[t] {
+                        work.push(t);
+                    }
+                }
+            }
+        }
+        input
+    }
+}
+
+pub fn optimize(func: &mut LiftedFunction) {
+    let graph = Graph::new(func);
+    strip_saved_regs(func);
+    recover_args(func, &graph);
+
+    // Intern every register key the function uses, once; the passes below never
+    // introduce a register that is not already here.
     let mut intern = Interner::default();
+    for r in TRACKED {
+        intern.intern(r);
+    }
     for b in &func.blocks {
         for s in &b.stmts {
             each_use(s, &mut |u| {
@@ -97,14 +147,21 @@ pub fn optimize(func: &mut LiftedFunction) {
             });
         }
     }
+    settle_values(func, &graph, &intern);
 
-    for _ in 0..3 {
-        let live_out = liveness(func, &intern).1;
+    for pass in 0..3 {
+        let (live_in, live_out) = liveness(func, &graph, &intern);
+        if pass == 0 {
+            func.params = entry_params(live_in.first(), &intern);
+            for (b, lo) in func.blocks.iter_mut().zip(&live_out) {
+                name_call_results(b, lo, &intern);
+            }
+        }
         let mut changed = false;
-        for b in &mut func.blocks {
-            let lo = live_out.get(&b.start);
-            changed |= propagate(&mut b.stmts, lo, &intern);
-            changed |= dce(&mut b.stmts, lo, &intern);
+        let LiftedFunction { blocks, moved, dropped, .. } = func;
+        for (b, lo) in blocks.iter_mut().zip(&live_out) {
+            changed |= propagate(b, lo, &intern, moved);
+            changed |= dce(b, lo, &intern, dropped);
         }
         if !changed {
             break;
@@ -138,7 +195,18 @@ pub fn canon(r: &str) -> &'static str {
     }
 }
 
+const XMM: [&str; 32] = [
+    "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11",
+    "xmm12", "xmm13", "xmm14", "xmm15", "xmm16", "xmm17", "xmm18", "xmm19", "xmm20", "xmm21", "xmm22",
+    "xmm23", "xmm24", "xmm25", "xmm26", "xmm27", "xmm28", "xmm29", "xmm30", "xmm31",
+];
+
+/// The storage a register name refers to: the 64-bit parent of a GPR, and the
+/// xmm register for the ymm/zmm register that contains it.
 pub(crate) fn key(r: &str) -> &str {
+    if let Some(n) = r.strip_prefix("ymm").or_else(|| r.strip_prefix("zmm")) {
+        return n.parse().ok().and_then(|i: usize| XMM.get(i).copied()).unwrap_or(r);
+    }
     match canon(r) {
         "?" => r,
         c => c,
@@ -181,6 +249,7 @@ pub(crate) fn collect_regs(e: &Expr, out: &mut Vec<String>) {
             collect_regs(a, out);
             collect_regs(b, out);
         }
+        Expr::Func { args, .. } => args.iter().for_each(|a| collect_regs(a, out)),
         _ => {}
     }
 }
@@ -202,6 +271,7 @@ fn each_reg(e: &Expr, f: &mut dyn FnMut(&str)) {
             each_reg(a, f);
             each_reg(b, f);
         }
+        Expr::Func { args, .. } => args.iter().for_each(|a| each_reg(a, f)),
         _ => {}
     }
 }
@@ -259,6 +329,7 @@ pub(crate) fn contains_mem(e: &Expr) -> bool {
         Expr::Un { e, .. } | Expr::LNot(e) => contains_mem(e),
         Expr::Field { .. } => true,
         Expr::Ternary { cond, a, b } => contains_mem(cond) || contains_mem(a) || contains_mem(b),
+        Expr::Func { args, .. } => args.iter().any(contains_mem),
         _ => false,
     }
 }
@@ -271,6 +342,7 @@ fn expr_nodes(e: &Expr) -> usize {
         Expr::Call { target, .. } => expr_nodes(target),
         Expr::Field { base, .. } => expr_nodes(base),
         Expr::Ternary { cond, a, b } => expr_nodes(cond) + expr_nodes(a) + expr_nodes(b),
+        Expr::Func { args, .. } => args.iter().map(expr_nodes).sum(),
         _ => 0,
     }
 }
@@ -292,6 +364,7 @@ fn collect_stack(e: &Expr, out: &mut Vec<i64>) {
             collect_stack(a, out);
             collect_stack(b, out);
         }
+        Expr::Func { args, .. } => args.iter().for_each(|a| collect_stack(a, out)),
         _ => {}
     }
 }
@@ -333,6 +406,7 @@ pub(crate) fn subst(e: &mut Expr, reg: &str, val: &Expr) {
             subst(a, reg, val);
             subst(b, reg, val);
         }
+        Expr::Func { args, .. } => args.iter_mut().for_each(|a| subst(a, reg, val)),
         _ => {}
     }
 }
@@ -368,17 +442,10 @@ fn for_each_def(s: &Stmt, f: &mut dyn FnMut(&str)) {
         Stmt::Assign {
             dst: Expr::Reg(r), ..
         } if !is_partial_reg(r) => f(key(r)),
-        Stmt::Call { name, ret, .. } => {
-            let string_op = ret.is_none() && matches!(name.as_deref(), Some("memset" | "memcpy"));
-            if string_op {
-                STRING_OP_CLOBBERS.iter().for_each(|r| f(r));
-            } else {
-                CALL_CLOBBERS.iter().for_each(|r| f(r));
-            }
-            if let Some(Expr::Reg(r)) = ret {
-                f(key(r));
-            }
-        }
+        // Inline string operations have no result; the lifter states what they
+        // do to their registers in separate assignments.
+        Stmt::Call { ret: None, .. } => {}
+        Stmt::Call { .. } => CALL_CLOBBERS.iter().for_each(|r| f(r)),
         Stmt::Asm { defs, .. } => defs.iter().for_each(|r| f(key(r))),
         _ => {}
     }
@@ -446,11 +513,11 @@ fn strip_saved_regs(func: &mut LiftedFunction) {
     for s in func.blocks.iter().flat_map(|b| &b.stmts) {
         if let Stmt::Store {
             addr: Expr::StackAddr(o),
-            size: 8,
+            size,
             src: Expr::Reg(r),
         } = s
         {
-            if SAVED_REGS.contains(&key(r)) {
+            if saved_width(key(r)) == Some(*size) {
                 let k = key(r).to_string();
                 slots
                     .entry(*o)
@@ -465,12 +532,12 @@ fn strip_saved_regs(func: &mut LiftedFunction) {
     }
 
     let is_save = |s: &Stmt, off: i64, reg: &str| {
-        matches!(s, Stmt::Store { addr: Expr::StackAddr(o), size: 8, src: Expr::Reg(r) }
-            if *o == off && key(r) == reg)
+        matches!(s, Stmt::Store { addr: Expr::StackAddr(o), size, src: Expr::Reg(r) }
+            if *o == off && key(r) == reg && saved_width(reg) == Some(*size))
     };
     let is_restore = |s: &Stmt, off: i64, reg: &str| {
-        matches!(s, Stmt::Assign { dst: Expr::Reg(r), src: Expr::Mem { addr, size: 8 } }
-            if key(r) == reg && **addr == Expr::StackAddr(off))
+        matches!(s, Stmt::Assign { dst: Expr::Reg(r), src: Expr::Mem { addr, size } }
+            if key(r) == reg && **addr == Expr::StackAddr(off) && saved_width(reg) == Some(*size))
     };
 
     // A stack address loaded into a register nothing reads (`lea r11, [rsp+40h]`
@@ -480,6 +547,8 @@ fn strip_saved_regs(func: &mut LiftedFunction) {
         .iter()
         .flat_map(|b| &b.stmts)
         .flat_map(stmt_uses)
+        // Call arguments are not recovered yet.
+        .chain(ARG_REGS.iter().map(|r| r.to_string()))
         .collect();
 
     let mut strip: Vec<(i64, String)> = Vec::new();
@@ -509,12 +578,28 @@ fn strip_saved_regs(func: &mut LiftedFunction) {
     if strip.is_empty() {
         return;
     }
-    for b in &mut func.blocks {
-        b.stmts.retain(|s| {
-            !strip
+    let LiftedFunction { blocks, dropped, .. } = func;
+    for b in blocks {
+        b.retain(|s, ip| {
+            let hit = strip
                 .iter()
-                .any(|(o, r)| is_save(s, *o, r) || is_restore(s, *o, r))
+                .find(|(o, r)| is_save(s, *o, r) || is_restore(s, *o, r));
+            if let Some((_, r)) = hit {
+                dropped.push(Dropped { ip, reg: r.clone(), saved: true });
+            }
+            hit.is_none()
         });
+    }
+}
+
+/// Size of a full save of a callee-saved register.
+fn saved_width(reg: &str) -> Option<u8> {
+    if SAVED_REGS.contains(&reg) {
+        Some(8)
+    } else if SAVED_XMM.contains(&reg) {
+        Some(16)
+    } else {
+        None
     }
 }
 
@@ -579,10 +664,53 @@ fn forward_may(func: &LiftedFunction, gen: &dyn Fn(&Stmt) -> bool) -> HashMap<u6
 // Call-argument recovery
 // ---------------------------------------------------------------------------
 
-/// Arguments are the convention registers written since the last call, plus
-/// contiguous outgoing stack slots. Arguments stay register reads so later
-/// propagation can only inline values it has proven unchanged.
-fn recover_args(func: &mut LiftedFunction) {
+/// Argument slot of a convention register: bits 0..4 for the integer registers,
+/// 4..8 for the float ones.
+fn arg_bit(reg: &str) -> Option<u32> {
+    let at = |regs: &[&str; 4]| regs.iter().position(|r| *r == reg);
+    match at(&ARG_REGS) {
+        Some(k) => Some(1 << k),
+        None => at(&FLOAT_ARG_REGS).map(|k| 1 << (k + 4)),
+    }
+}
+
+/// What each argument register may hold, one byte of `arg_bit`s per question:
+/// a value written since the last call, the value it had at function entry, or
+/// what the last call left in it.
+const WRITTEN: u32 = 0;
+const ENTRY: u32 = 8;
+const RESULT: u32 = 16;
+
+fn step_arg_state(s: &Stmt, mut st: u32) -> u32 {
+    let mut full = |d: &str| {
+        if let Some(b) = arg_bit(key(d)) {
+            st = (st & !(b << ENTRY | b << RESULT)) | b << WRITTEN;
+        }
+    };
+    match s {
+        Stmt::Call { ret: Some(_), .. } => return 0xff << RESULT,
+        Stmt::Assign {
+            dst: Expr::Reg(r), ..
+        } if is_partial_reg(r) => {
+            if let Some(b) = arg_bit(key(r)) {
+                st |= b << WRITTEN;
+            }
+        }
+        Stmt::Assign {
+            dst: Expr::Reg(r), ..
+        } => full(r),
+        Stmt::Asm { defs, .. } => defs.iter().for_each(|d| full(d)),
+        _ => {}
+    }
+    st
+}
+
+/// Arguments are the convention registers that may have been written since the
+/// last call on some path, plus contiguous outgoing stack slots. Arguments stay
+/// register reads so later propagation can only inline values it has proven
+/// unchanged. Where a slot's integer and float registers were both written, the
+/// call lists both in `also` and [`settle_values`] decides.
+fn recover_args(func: &mut LiftedFunction, graph: &Graph) {
     // Slots read or address-taken anywhere must keep their stores.
     let mut seen: Vec<i64> = Vec::new();
     for s in func.blocks.iter().flat_map(|b| &b.stmts) {
@@ -598,44 +726,56 @@ fn recover_args(func: &mut LiftedFunction) {
     }
     let read_slots: HashSet<i64> = seen.into_iter().collect();
 
-    for b in &mut func.blocks {
-        let mut written: HashSet<String> = HashSet::new();
+    let input = {
+        let blocks = &func.blocks;
+        graph.forward(0xff << ENTRY, &|i, st| {
+            blocks[i].stmts.iter().fold(st, |st, s| step_arg_state(s, st))
+        })
+    };
+
+    let LiftedFunction { blocks, moved, .. } = func;
+    for (b, &first) in blocks.iter_mut().zip(&input) {
+        let mut st = first;
+        // Registers whose only write since the last call was to a low part.
+        let mut partial: [Option<String>; 4] = Default::default();
         let mut slots: BTreeMap<i64, (usize, Expr)> = BTreeMap::new();
+        let mut emptied = false;
         for i in 0..b.stmts.len() {
+            let before = st;
+            st = step_arg_state(&b.stmts[i], st);
             let call_sp = match &b.stmts[i] {
-                Stmt::Call { args, sp, .. } => {
-                    if args.is_empty() {
-                        Some(*sp)
-                    } else {
-                        written.clear();
-                        slots.clear();
-                        None
-                    }
-                }
+                Stmt::Call { ret: Some(_), sp, .. } => *sp,
                 Stmt::Store {
                     addr: Expr::StackAddr(o),
                     src,
                     ..
                 } => {
                     slots.insert(*o, (i, src.clone()));
-                    None
+                    continue;
                 }
-                other => {
-                    for_each_def(other, &mut |d| {
-                        written.insert(d.to_string());
-                    });
-                    None
+                Stmt::Assign {
+                    dst: Expr::Reg(r), ..
+                } => {
+                    if let Some(k) = ARG_REGS.iter().position(|a| *a == key(r)) {
+                        let fresh = before & (1 << k) == 0 || partial[k].as_deref() == Some(r);
+                        partial[k] = (is_partial_reg(r) && fresh).then(|| r.clone());
+                    }
+                    continue;
                 }
+                Stmt::Asm { .. } => {
+                    partial = Default::default();
+                    continue;
+                }
+                _ => continue,
             };
-            let Some(sp) = call_sp else { continue };
 
             let mut stack_args = Vec::new();
-            if let Some(sp) = sp {
+            if let Some(sp) = call_sp {
                 let mut off = sp + FIRST_STACK_ARG;
                 while let Some((at, val)) = slots.get(&off) {
                     let settled = match val {
                         Expr::Imm(_) | Expr::Str(_) | Expr::Sym(_) | Expr::StackAddr(_) => true,
-                        Expr::Reg(r) => !b.stmts[at + 1..i].iter().any(|s| defines(s, key(r))),
+                        Expr::Reg(r) => !b.stmts[at + 1..i].iter().any(|s| writes_reg(s, key(r))),
                         _ => false,
                     };
                     if settled && !read_slots.contains(&off) {
@@ -653,56 +793,274 @@ fn recover_args(func: &mut LiftedFunction) {
                 }
             }
 
-            let has = |k: usize| written.contains(ARG_REGS[k]) || written.contains(FLOAT_ARG_REGS[k]);
+            let int = |k: usize| before & (1 << k) != 0;
+            let float = |k: usize| before & (1 << (k + 4)) != 0;
             let n = if stack_args.is_empty() {
-                (0..4).rev().find(|&k| has(k)).map_or(0, |k| k + 1)
+                (0..4).rev().find(|&k| int(k) || float(k)).map_or(0, |k| k + 1)
             } else {
                 4
             };
-            let mut new_args: Vec<Expr> = (0..n)
-                .map(|k| {
-                    let float = !written.contains(ARG_REGS[k]) && written.contains(FLOAT_ARG_REGS[k]);
-                    Expr::reg(if float { FLOAT_ARG_REGS[k] } else { ARG_REGS[k] })
-                })
-                .collect();
+            let mut new_args: Vec<Expr> = Vec::with_capacity(n + stack_args.len());
+            let mut both: Vec<&'static str> = Vec::new();
+            for k in 0..n {
+                let reg = match (int(k), float(k)) {
+                    (true, true) => {
+                        both.extend([ARG_REGS[k], FLOAT_ARG_REGS[k]]);
+                        // Not a read until settle_values has decided.
+                        new_args.push(Expr::Raw(String::new()));
+                        continue;
+                    }
+                    (true, false) => partial[k].as_deref().unwrap_or(ARG_REGS[k]),
+                    (false, true) => FLOAT_ARG_REGS[k],
+                    // `f(g(x), y)` with floats: the result of the last call is
+                    // already where the next one wants it.
+                    (false, false)
+                        if k == 0
+                            && before & (1 << ENTRY | 1 << RESULT) == 1 << RESULT
+                            && (1..n).any(float)
+                            && !(1..n).any(int) =>
+                    {
+                        FLOAT_ARG_REGS[0]
+                    }
+                    (false, false) => ARG_REGS[k],
+                };
+                new_args.push(Expr::reg(reg));
+            }
             for (at, val) in stack_args {
                 if let Some(at) = at {
                     b.stmts[at] = Stmt::Nop;
+                    emptied = true;
+                    moved.push((b.ips[at], b.ips[i]));
                 }
                 new_args.push(val);
             }
-            if let Stmt::Call { args, .. } = &mut b.stmts[i] {
+            if let Stmt::Call { args, also, .. } = &mut b.stmts[i] {
                 *args = new_args;
+                *also = both;
             }
-            written.clear();
+            partial = Default::default();
             slots.clear();
         }
-        b.stmts.retain(|s| !matches!(s, Stmt::Nop));
+        if emptied {
+            b.retain(|s, _| !matches!(s, Stmt::Nop));
+        }
     }
 }
 
+/// Does `s` write any part of `reg`?
+fn writes_reg(s: &Stmt, reg: &str) -> bool {
+    defines(s, reg) || matches!(s, Stmt::Assign { dst: Expr::Reg(r), .. } if key(r) == reg)
+}
+
 // ---------------------------------------------------------------------------
-// Parameters and returns
+// Parameters, returns, and the integer/float choice
 // ---------------------------------------------------------------------------
 
-/// Convention registers that are live on entry are the function's parameters.
-fn entry_params(func: &LiftedFunction) -> Vec<String> {
-    let Some(first) = func.blocks.first() else {
-        return Vec::new();
-    };
-    let mut intern = Interner::default();
-    for b in &func.blocks {
-        for s in &b.stmts {
-            each_use(s, &mut |u| {
-                intern.intern(u);
-            });
-            for_each_def(s, &mut |d| {
-                intern.intern(key(d));
-            });
+/// Registers that carry arguments and return values.
+const TRACKED: [&str; 9] = [
+    "rax", "rcx", "rdx", "r8", "r9", "xmm0", "xmm1", "xmm2", "xmm3",
+];
+const RAX: u32 = 1 << 0;
+const XMM0: u32 = 1 << 5;
+/// Second group of state bits for [`settle_values`]: written at all, whether or
+/// not the value has another use.
+const ANY: u32 = 16;
+/// rax was written in full, not only through al/ah/ax.
+const RAX_FULL: u32 = 1 << 30;
+
+fn tracked_bit(reg: &str) -> Option<u32> {
+    TRACKED.iter().position(|r| *r == reg).map(|i| 1 << i)
+}
+
+/// Decide what each return carries and which register each doubtful argument
+/// slot uses. Compilers do not emit writes nothing reads, so a value with no
+/// other use that reaches a return or a call is what that return or call takes.
+/// Where that settles nothing, both registers are named.
+fn settle_values(func: &mut LiftedFunction, graph: &Graph, intern: &Interner) {
+    // Returns read nothing yet, so that only other uses count.
+    let mut undecided = false;
+    for s in func.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+        match s {
+            Stmt::Return(r) => {
+                *r = None;
+                undecided = true;
+            }
+            Stmt::Call { also, .. } => undecided |= !also.is_empty(),
+            _ => {}
         }
     }
-    let live_in = liveness(func, &intern).0;
-    let Some(entry) = live_in.get(&first.start) else {
+    if !undecided {
+        func.ret = RetKind::Void;
+        return;
+    }
+
+    // Writes of tracked registers that nothing reads: (statement, bit).
+    let live_out = liveness(func, graph, intern).1;
+    let unread: Vec<Vec<(usize, u32)>> = func
+        .blocks
+        .iter()
+        .zip(live_out)
+        .map(|(b, mut live)| {
+            let mut out = Vec::new();
+            for (i, s) in b.stmts.iter().enumerate().rev() {
+                let is_live = |r: &str| intern.get(r).is_some_and(|id| live.contains(id));
+                match s {
+                    Stmt::Assign {
+                        dst: Expr::Reg(r), ..
+                    } => {
+                        if let Some(bit) = tracked_bit(key(r)).filter(|_| !is_live(key(r))) {
+                            out.push((i, bit));
+                            continue;
+                        }
+                    }
+                    Stmt::Asm { defs, .. } => {
+                        for d in defs {
+                            if let Some(bit) = tracked_bit(key(d)).filter(|_| !is_live(key(d))) {
+                                out.push((i, bit));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                step_live(s, &mut live, intern);
+            }
+            out.reverse();
+            out
+        })
+        .collect();
+
+    // Low bits: an unread write reaches here. `ANY` bits: some write does.
+    let step = |s: &Stmt, lost: u32, mut st: u32| {
+        match s {
+            Stmt::Call { ret: Some(_), .. } => return RAX << ANY | RAX_FULL,
+            Stmt::Assign {
+                dst: Expr::Reg(r), ..
+            } => {
+                if let Some(b) = tracked_bit(key(r)) {
+                    if !is_partial_reg(r) {
+                        st &= !b;
+                        if b == RAX {
+                            st |= RAX_FULL;
+                        }
+                    }
+                    st |= b << ANY;
+                }
+            }
+            Stmt::Asm { defs, .. } => {
+                for d in defs {
+                    if let Some(b) = tracked_bit(key(d)) {
+                        st = (st & !b) | b << ANY;
+                        if b == RAX {
+                            st |= RAX_FULL;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        st | lost
+    };
+    let lost_at = |block: usize, i: usize, next: &mut usize| {
+        let mut bits = 0;
+        while let Some(&(_, b)) = unread[block].get(*next).filter(|(at, _)| *at == i) {
+            bits |= b;
+            *next += 1;
+        }
+        bits
+    };
+    let input = {
+        let blocks = &func.blocks;
+        graph.forward(0, &|bi, mut st| {
+            let mut next = 0;
+            for (i, s) in blocks[bi].stmts.iter().enumerate() {
+                let lost = lost_at(bi, i, &mut next);
+                st = step(s, lost, st);
+            }
+            st
+        })
+    };
+
+    // Settle the calls, and collect the state at every return.
+    let mut returns: Vec<(usize, usize, u32, Option<String>)> = Vec::new();
+    for (bi, b) in func.blocks.iter_mut().enumerate() {
+        let mut st = input[bi];
+        let mut next = 0;
+        let mut low: Option<String> = None;
+        for i in 0..b.stmts.len() {
+            let lost = lost_at(bi, i, &mut next);
+            match &mut b.stmts[i] {
+                Stmt::Call { args, also, .. } if !also.is_empty() => {
+                    let pairs = std::mem::take(also);
+                    for p in pairs.chunks(2) {
+                        let (int, float) = (p[0], p[1]);
+                        let has = |r: &str| tracked_bit(r).is_some_and(|b| st & b != 0);
+                        let k = ARG_REGS.iter().position(|r| *r == int).unwrap_or(0);
+                        args[k] = match (has(int), has(float)) {
+                            (true, true) => Expr::either(Expr::reg(int), Expr::reg(float)),
+                            (false, true) => {
+                                also.push(int);
+                                Expr::reg(float)
+                            }
+                            _ => {
+                                also.push(float);
+                                Expr::reg(int)
+                            }
+                        };
+                    }
+                }
+                Stmt::Return(_) => returns.push((bi, i, st, low.clone())),
+                Stmt::Assign {
+                    dst: Expr::Reg(r), ..
+                } if key(r) == "rax" => low = is_partial_reg(r).then(|| r.clone()),
+                _ => {}
+            }
+            st = step(&b.stmts[i], lost, st);
+        }
+    }
+
+    let sure = returns.iter().fold(0, |acc, r| acc | r.2) & (RAX | XMM0);
+    let (mut ints, mut floats, mut eithers) = (false, false, false);
+    for (bi, i, st, low) in returns {
+        let any = |b: u32| st & (b << ANY) != 0;
+        let int = || {
+            // Only al was ever written: the function returns a byte.
+            let name = low.as_deref().filter(|_| st & RAX_FULL == 0).unwrap_or("rax");
+            Expr::reg(name)
+        };
+        let value = match (st & RAX != 0, st & XMM0 != 0) {
+            (true, true) => {
+                eithers = true;
+                Some(Expr::either(int(), Expr::reg("xmm0")))
+            }
+            (false, true) => Some(Expr::reg("xmm0")),
+            (true, false) => Some(int()),
+            _ if sure == XMM0 => (any(XMM0) || any(RAX)).then(|| Expr::reg("xmm0")),
+            _ if any(RAX) => Some(int()),
+            _ => any(XMM0).then(|| Expr::reg("xmm0")),
+        };
+        match &value {
+            Some(Expr::Reg(r)) if r == "xmm0" => floats = true,
+            Some(Expr::Reg(_)) => ints = true,
+            _ => {}
+        }
+        func.blocks[bi].stmts[i] = Stmt::Return(value);
+    }
+    func.ret = match (ints, floats) {
+        _ if eithers => RetKind::Either,
+        (true, true) => RetKind::Either,
+        (true, false) => RetKind::Int,
+        (false, true) => RetKind::Float,
+        (false, false) => RetKind::Void,
+    };
+    if func.ret == RetKind::Either {
+        func.limitations
+            .push("the return value is in rax or xmm0; the code does not say which".into());
+    }
+}
+
+/// Convention registers that are live on entry are the function's parameters.
+fn entry_params(entry: Option<&Bits>, intern: &Interner) -> Vec<String> {
+    let Some(entry) = entry else {
         return Vec::new();
     };
     ARG_REGS
@@ -713,26 +1071,22 @@ fn entry_params(func: &LiftedFunction) -> Vec<String> {
         .collect()
 }
 
-/// `return rax` when no path ever writes rax is just `return`.
-fn normalize_returns(func: &mut LiftedFunction) {
-    let writes = |s: &Stmt| {
-        defines(s, "rax")
-            || matches!(s, Stmt::Assign { dst: Expr::Reg(r), .. } if key(r) == "rax")
-    };
-    let may = forward_may(func, &writes);
-    for b in &mut func.blocks {
-        let mut written = may.get(&b.start).copied().unwrap_or(false);
-        for s in &mut b.stmts {
-            if !written {
-                if let Stmt::Return(Some(Expr::Reg(r))) = s {
-                    if key(r) == "rax" {
-                        *s = Stmt::Return(None);
-                        continue;
-                    }
-                }
+/// A call leaves nothing of the old value in xmm0, so a later read of it means
+/// the call returned a float.
+fn name_call_results(b: &mut LiftedBlock, live_out: &Bits, intern: &Interner) {
+    let mut live = live_out.clone();
+    let is_live = |live: &Bits, r: &str| intern.get(r).is_some_and(|id| live.contains(id));
+    for s in b.stmts.iter_mut().rev() {
+        if let Stmt::Call { ret: Some(ret), .. } = s {
+            if is_live(&live, "xmm0") {
+                *ret = if is_live(&live, "rax") {
+                    Expr::either(ret.clone(), Expr::reg("xmm0"))
+                } else {
+                    Expr::reg("xmm0")
+                };
             }
-            written |= writes(s);
         }
+        step_live(s, &mut live, intern);
     }
 }
 
@@ -740,24 +1094,32 @@ fn normalize_returns(func: &mut LiftedFunction) {
 // Copy / expression propagation (single use, within a block)
 // ---------------------------------------------------------------------------
 
-fn propagate(stmts: &mut Vec<Stmt>, live_out: Option<&Bits>, intern: &Interner) -> bool {
+fn propagate(
+    b: &mut LiftedBlock,
+    live_out: &Bits,
+    intern: &Interner,
+    moved: &mut Vec<(u64, u64)>,
+) -> bool {
     let mut changed = false;
     let mut i = 0;
-    while i < stmts.len() {
+    while i < b.stmts.len() {
         // Candidate: reg = pure_expr
-        let candidate = match &stmts[i] {
+        let candidate = match &b.stmts[i] {
             Stmt::Assign {
                 dst: Expr::Reg(r),
                 src,
-            } if !is_partial_reg(r) && !is_call_expr(src) && expr_nodes(src) <= MAX_INLINE_NODES => {
-                Some((key(r).to_string(), src.clone()))
-            }
+            } if !is_call_expr(src) && expr_nodes(src) <= MAX_INLINE_NODES => Some((r.clone(), src.clone())),
             _ => None,
         };
-        if let Some((reg, val)) = candidate {
-            if let Some(u) = single_use(stmts, i, &reg, &val, live_out, intern) {
-                subst_stmt(&mut stmts[u], &reg, &val);
-                stmts.remove(i);
+        if let Some((name, val)) = candidate {
+            let reg = key(&name);
+            // A partial write can only replace a read of that same part.
+            let fits = |u: usize| !is_partial_reg(&name) || reads_only_as(&b.stmts[u], reg, &name);
+            if let Some(u) = single_use(&b.stmts, i, reg, &val, live_out, intern).filter(|&u| fits(u)) {
+                subst_stmt(&mut b.stmts[u], reg, &val);
+                moved.push((b.ips[i], b.ips[u]));
+                b.stmts.remove(i);
+                b.ips.remove(i);
                 changed = true;
                 continue; // re-examine at same index
             }
@@ -765,6 +1127,35 @@ fn propagate(stmts: &mut Vec<Stmt>, live_out: Option<&Bits>, intern: &Interner) 
         i += 1;
     }
     changed
+}
+
+/// Is every read of `reg` in `s` spelled `name`?
+fn reads_only_as(s: &Stmt, reg: &str, name: &str) -> bool {
+    let mut ok = true;
+    let mut check = |r: &str| ok &= key(r) != reg || r == name;
+    match s {
+        Stmt::Assign { dst, src } => {
+            match dst {
+                Expr::Mem { addr, .. } => each_reg(addr, &mut check),
+                Expr::Reg(r) if is_partial_reg(r) => check(r),
+                _ => {}
+            }
+            each_reg(src, &mut check);
+        }
+        Stmt::Store { addr, src, .. } => {
+            each_reg(addr, &mut check);
+            each_reg(src, &mut check);
+        }
+        Stmt::Call { target, args, .. } => {
+            each_reg(target, &mut check);
+            args.iter().for_each(|a| each_reg(a, &mut check));
+        }
+        Stmt::Branch { cond, .. } => each_reg(cond, &mut check),
+        Stmt::Switch { value, .. } => each_reg(value, &mut check),
+        Stmt::Return(Some(e)) => each_reg(e, &mut check),
+        _ => {}
+    }
+    ok
 }
 
 /// The one statement that reads this definition, if inlining there is safe: the
@@ -775,7 +1166,7 @@ fn single_use(
     def: usize,
     reg: &str,
     val: &Expr,
-    live_out: Option<&Bits>,
+    live_out: &Bits,
     intern: &Interner,
 ) -> Option<usize> {
     let mut inputs = Vec::new();
@@ -814,7 +1205,7 @@ fn single_use(
     if limit < stmts.len() {
         return None; // not proven dead past the window
     }
-    let live = live_out.is_some_and(|lo| intern.get(reg).is_some_and(|id| lo.contains(id)));
+    let live = intern.get(reg).is_some_and(|id| live_out.contains(id));
     if live {
         return None;
     }
@@ -829,59 +1220,65 @@ fn is_call_expr(e: &Expr) -> bool {
 // Dead-store elimination (uses global liveness)
 // ---------------------------------------------------------------------------
 
-fn dce(stmts: &mut Vec<Stmt>, live_out: Option<&Bits>, intern: &Interner) -> bool {
+fn dce(b: &mut LiftedBlock, live_out: &Bits, intern: &Interner, dropped: &mut Vec<Dropped>) -> bool {
     // live-after for each statement, computed backward from live_out.
-    let n = stmts.len();
+    let n = b.stmts.len();
     let mut dead = vec![false; n];
-    let mut live = live_out.cloned().unwrap_or_else(|| Bits::new(intern.len()));
+    let mut any = false;
+    let mut live = live_out.clone();
     for i in (0..n).rev() {
         if let Stmt::Assign {
             dst: Expr::Reg(r), ..
-        } = &stmts[i]
+        } = &b.stmts[i]
         {
             let k = key(r);
             let live_k = intern.get(k).is_some_and(|id| live.contains(id));
             if !live_k && k != "?" && k != "rsp" {
                 // A dead assignment neither defines nor reads anything.
                 dead[i] = true;
+                any = true;
+                dropped.push(Dropped { ip: b.ips[i], reg: k.to_string(), saved: false });
                 continue;
             }
         }
-        for_each_def(&stmts[i], &mut |d| {
-            if let Some(id) = intern.get(key(d)) {
-                live.remove(id);
-            }
-        });
-        each_use(&stmts[i], &mut |u| {
-            if let Some(id) = intern.get(u) {
-                live.insert(id);
-            }
-        });
+        step_live(&b.stmts[i], &mut live, intern);
     }
-    if !dead.iter().any(|d| *d) {
+    if !any {
         return false;
     }
     let mut i = 0;
-    stmts.retain(|_| {
-        let keep = !dead[i];
+    b.retain(|_, _| {
         i += 1;
-        keep
+        !dead[i - 1]
     });
     true
+}
+
+/// Move `live` from after `s` to before it.
+fn step_live(s: &Stmt, live: &mut Bits, intern: &Interner) {
+    for_each_def(s, &mut |d| {
+        if let Some(id) = intern.get(key(d)) {
+            live.remove(id);
+        }
+    });
+    each_use(s, &mut |u| {
+        if let Some(id) = intern.get(u) {
+            live.insert(id);
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
 // Global liveness (backward dataflow over the block CFG)
 // ---------------------------------------------------------------------------
 
-type LiveSets = HashMap<u64, Bits>;
-
 /// (live-in, live-out) per block, as bitsets over interned register ids. A key
 /// not in the interner is not live anywhere, so it is ignored.
-fn liveness(func: &LiftedFunction, intern: &Interner) -> (LiveSets, LiveSets) {
+fn liveness(func: &LiftedFunction, graph: &Graph, intern: &Interner) -> (Vec<Bits>, Vec<Bits>) {
     let n = intern.len();
-    let mut use_b: LiveSets = HashMap::new();
-    let mut def_b: LiveSets = HashMap::new();
+    let count = func.blocks.len();
+    let mut use_b = Vec::with_capacity(count);
+    let mut def_b = Vec::with_capacity(count);
     for b in &func.blocks {
         let mut used = Bits::new(n);
         let mut defined = Bits::new(n);
@@ -899,39 +1296,28 @@ fn liveness(func: &LiftedFunction, intern: &Interner) -> (LiveSets, LiveSets) {
                 }
             });
         }
-        use_b.insert(b.start, used);
-        def_b.insert(b.start, defined);
+        use_b.push(used);
+        def_b.push(defined);
     }
 
-    let mut live_in: LiveSets = HashMap::new();
-    let mut live_out: LiveSets = HashMap::new();
-    for b in &func.blocks {
-        live_in.insert(b.start, Bits::new(n));
-        live_out.insert(b.start, Bits::new(n));
-    }
-
+    // live_in = use ∪ (live_out − def)
+    let mut live_in = use_b;
+    let mut live_out = vec![Bits::new(n); count];
     let mut changed = true;
     while changed {
         changed = false;
-        for b in func.blocks.iter().rev() {
-            let mut out = Bits::new(n);
-            for s in &b.succ {
-                if let Some(li) = live_in.get(s) {
-                    out.union(li);
-                }
+        for i in (0..count).rev() {
+            let mut grew = false;
+            for &t in &graph.succ[i] {
+                grew |= live_out[i].union(&live_in[t]);
             }
-            // live_in = use ∪ (live_out − def)
-            let mut inn = use_b[&b.start].clone();
-            for (word, (&o, &d)) in inn.w.iter_mut().zip(out.w.iter().zip(&def_b[&b.start].w)) {
-                *word |= o & !d;
+            if !grew {
+                continue;
             }
-            if live_out[&b.start] != out {
-                live_out.insert(b.start, out);
-                changed = true;
-            }
-            if live_in[&b.start] != inn {
-                live_in.insert(b.start, inn);
-                changed = true;
+            for (w, (&o, &d)) in live_in[i].w.iter_mut().zip(live_out[i].w.iter().zip(&def_b[i].w)) {
+                let new = *w | (o & !d);
+                changed |= new != *w;
+                *w = new;
             }
         }
     }
