@@ -20,6 +20,7 @@ pub mod func;
 pub mod ir;
 pub mod lift;
 pub mod loader;
+pub mod matching;
 pub mod program;
 pub mod refs;
 pub mod resolve;

@@ -636,10 +636,9 @@ fn references_cover_jumps_pointers_and_tables() {
         Instruction::with2(Code::Add_rm64_imm8, RSP, 0x28).unwrap(),
         Instruction::with(Code::Retnq),
     ]);
-    let jumps = iced_x86::BlockEncoder::encode(
-        64,
-        iced_x86::InstructionBlock::new(
-            &[
+    let jumps = assemble_at(
+        TEXT + 0x400,
+        &[
                 Instruction::with2(Code::Movups_xmm_xmmm128, XMM0, MemoryOperand::with_base_displ(RIP, global as i64 - 8)).unwrap(),
                 Instruction::with2(Code::Lea_r64_m, RDX, MemoryOperand::with_base_displ(RIP, BASE as i64)).unwrap(),
                 Instruction::with2(
@@ -649,13 +648,8 @@ fn references_cover_jumps_pointers_and_tables() {
                 )
                 .unwrap(),
                 Instruction::with_branch(Code::Jmp_rel32_64, callee).unwrap(),
-            ],
-            TEXT + 0x400,
-        ),
-        iced_x86::BlockEncoderOptions::NONE,
-    )
-    .unwrap()
-    .code_buffer;
+        ],
+    );
     let mut rdata = vec![0u8; 0x100];
     rdata[0x10..0x18].copy_from_slice(&callee.to_le_bytes());
     let bin = image(&[(TEXT, &calls), (TEXT + 0x400, &jumps), (callee, &[0xc3])], &rdata, &[]);
@@ -671,4 +665,79 @@ fn references_cover_jumps_pointers_and_tables() {
     assert_eq!(p.callees(&p.find_function(TEXT + 0x400)), [callee]);
     assert_eq!(how(global), [(How::Write, a), (How::Read, b)]);
     assert_eq!(how(table), [(How::Read, b)]);
+}
+
+// ---------------------------------------------------------------------------
+// The same function in another build
+// ---------------------------------------------------------------------------
+
+/// Code with a constant of its own.
+fn worker(at: u64, constant: i32) -> Vec<u8> {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    let v = [
+        Instruction::with2(Code::Mov_r32_rm32, EAX, MemoryOperand::with_base_displ(RCX, 0x10)).unwrap(),
+        Instruction::with2(Code::Imul_r32_rm32, EAX, EDX).unwrap(),
+        Instruction::with2(Code::Add_EAX_imm32, EAX, constant).unwrap(),
+        Instruction::with2(Code::Xor_rm32_r32, EAX, EDX).unwrap(),
+        Instruction::with2(Code::Mov_rm32_r32, MemoryOperand::with_base_displ(RCX, 0x14), EAX).unwrap(),
+        Instruction::with2(Code::Sub_rm32_r32, EAX, EDX).unwrap(),
+        Instruction::with(Code::Retnq),
+    ];
+    assemble_at(at, &v)
+}
+
+fn calls(at: u64, constant: i32, callees: &[u64]) -> Vec<u8> {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    let mut v = vec![
+        Instruction::with2(Code::Sub_rm64_imm8, RSP, 0x28).unwrap(),
+        Instruction::with2(Code::Mov_rm32_imm32, MemoryOperand::with_base_displ(RCX, 0x30), constant).unwrap(),
+        Instruction::with2(Code::Mov_rm32_imm32, MemoryOperand::with_base_displ(RCX, 0x34), constant + 1).unwrap(),
+    ];
+    v.extend(callees.iter().map(|&c| Instruction::with_branch(Code::Call_rel32_64, c).unwrap()));
+    v.push(Instruction::with2(Code::Add_rm64_imm8, RSP, 0x28).unwrap());
+    v.push(Instruction::with(Code::Retnq));
+    assemble_at(at, &v)
+}
+
+/// Copies of one function change places between two builds; the caller tells
+/// them apart, and without a caller the answer is that it is not known.
+#[test]
+fn match_tells_copies_apart_or_says_so() {
+    use redec_core::matching::{Matcher, Sure};
+    use redec_core::Program;
+    let program = |parts: &[(u64, Vec<u8>)]| {
+        let code: Vec<(u64, &[u8])> = parts.iter().map(|(va, b)| (*va, &b[..])).collect();
+        Program::from_binary(image(&code, &[], &[]))
+    };
+    let t = |n: u64| TEXT + 0x100 * n;
+    let old = program(&[
+        (t(0), calls(t(0), 1000, &[t(1), t(2), t(3)])),
+        (t(1), worker(t(1), 7)),
+        (t(2), worker(t(2), 7)),
+        (t(3), worker(t(3), 555)),
+        (t(4), worker(t(4), 9)),
+        (t(5), worker(t(5), 9)),
+    ]);
+    // The first two copies trade places, one function gets another constant,
+    // and everything moves by two.
+    let new = program(&[
+        (t(1), worker(t(1), 12345)),
+        (t(2), calls(t(2), 1000, &[t(4), t(3), t(5)])),
+        (t(3), worker(t(3), 7)),
+        (t(4), worker(t(4), 7)),
+        (t(5), worker(t(5), 556)),
+        (t(6), worker(t(6), 9)),
+        (t(7), worker(t(7), 9)),
+    ]);
+    let m = Matcher::new(&old, &new);
+    for (from, to) in [(0, 2), (1, 4), (2, 3), (3, 5)] {
+        let r = m.find(t(from));
+        assert_eq!(r.new, Some(t(to)), "{}", r.text());
+        assert_eq!(r.same_code, from != 3);
+    }
+    assert_eq!(m.find(t(1) + 3).new, Some(t(4) + 3), "inside a function");
+    for from in [4, 5] {
+        let r = m.find(t(from));
+        assert_eq!((r.new, r.sure), (None, Sure::NotFound), "{}", r.text());
+    }
 }

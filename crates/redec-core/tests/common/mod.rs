@@ -70,6 +70,10 @@ pub fn decompile(code: &[u8]) -> DecompiledFunction {
 /// Bytes of these instructions at [`TEXT`]. A branch goes to the instruction
 /// whose address is set to the branch target.
 pub fn assemble(insns: &[Instruction]) -> Vec<u8> {
-    let block = InstructionBlock::new(insns, TEXT);
+    assemble_at(TEXT, insns)
+}
+
+pub fn assemble_at(va: u64, insns: &[Instruction]) -> Vec<u8> {
+    let block = InstructionBlock::new(insns, va);
     BlockEncoder::encode(64, block, BlockEncoderOptions::NONE).expect("encodes").code_buffer
 }

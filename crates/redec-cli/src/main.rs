@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
+use redec_core::matching::Matcher;
 use redec_core::{cfg, Program};
 use std::path::PathBuf;
 
@@ -88,6 +89,15 @@ enum Cmd {
         #[arg(long)]
         names: Option<PathBuf>,
     },
+    /// Where functions or data of one build are in another, and how sure that is.
+    Match {
+        old: PathBuf,
+        new: PathBuf,
+        #[arg(required = true)]
+        addresses: Vec<String>,
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
     /// Diff two binaries: identical / added / removed functions.
     Bindiff { a: PathBuf, b: PathBuf },
     /// Export recovered prototypes as a C header (IDA-parseable).
@@ -158,6 +168,7 @@ fn main() -> Result<()> {
         Cmd::Bench { binary } => bench(&binary),
         Cmd::DecompAll { binary, out } => decomp_all(&binary, out),
         Cmd::Dump { binary, out, names } => dump::dump(&binary, &out, names),
+        Cmd::Match { old, new, addresses, json } => matches(&old, &new, &addresses, json),
         Cmd::Bindiff { a, b } => bindiff(&a, &b),
         Cmd::ExportHeaders { binary, out } => export(&binary, &out, redec_core::export::headers),
         Cmd::ExportIda { binary, out } => export(&binary, &out, redec_core::export::ida_script),
@@ -166,6 +177,29 @@ fn main() -> Result<()> {
         }
         Cmd::ExportGhidra { binary, out } => export(&binary, &out, redec_core::export::ghidra_script),
     }
+}
+
+fn matches(old: &PathBuf, new: &PathBuf, addresses: &[String], json: Option<PathBuf>) -> Result<()> {
+    let (old, new) = rayon::join(|| Program::load(old), || Program::load(new));
+    let (old, new) = (old?, new?);
+    let m = Matcher::new(&old, &new);
+    println!("{} of {} functions have the same code in both builds", m.same_code(), old.funcs.len());
+    let mut found = Vec::new();
+    for a in addresses {
+        // A file of addresses, one per line.
+        let list = match a.strip_prefix('@') {
+            Some(path) => std::fs::read_to_string(path)?.lines().map(str::to_string).collect(),
+            None => vec![a.clone()],
+        };
+        for a in &list {
+            found.push(m.find(resolve(&old, a)?));
+        }
+    }
+    match json {
+        Some(path) => std::fs::write(path, serde_json::to_string(&found)?)?,
+        None => found.iter().for_each(|f| print!("{}", f.text())),
+    }
+    Ok(())
 }
 
 fn bindiff(a: &PathBuf, b: &PathBuf) -> Result<()> {
