@@ -488,7 +488,7 @@ fn account(binary: &PathBuf, targets: &[String], limit: usize, json: Option<Path
         let mut r = account::AccountReport::default();
         for t in targets {
             let d = p.decompile(&p.find_function(resolve(&p, t)?));
-            r.losses.extend(account::check(&p.bin, &d, &mut r.stats));
+            r.losses.extend(account::check(&p.bin, &d, p.resolver().clobbers, &mut r.stats));
         }
         r
     };

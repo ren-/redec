@@ -1,6 +1,7 @@
 //! A lightweight address resolver passed into the lifter: turns raw data/code
 //! addresses into string literals, named globals, and function names.
 
+use crate::clobber::ClobberCache;
 use crate::strings::StringTable;
 use std::collections::HashMap;
 
@@ -9,6 +10,7 @@ pub struct Resolver<'a> {
     pub strings: Option<&'a StringTable>,
     pub names: Option<&'a HashMap<u64, String>>,
     pub image_base: u64,
+    pub clobbers: Option<&'a ClobberCache>,
 }
 
 impl<'a> Resolver<'a> {
@@ -17,6 +19,7 @@ impl<'a> Resolver<'a> {
             strings: None,
             names: None,
             image_base: 0,
+            clobbers: None,
         }
     }
 

@@ -142,13 +142,14 @@ fn audit_one(bin: &Binary, va: u64, d: &DecompiledFunction) -> FnAudit {
     }
     tail_calls += indirect.saturating_sub(unresolved);
 
-    // Inline `rep` string operations are modeled as calls with no return value.
+    // Inline `rep` string operations are modeled as named calls on rdi.
     let lifted_calls = d
         .lifted
         .blocks
         .iter()
         .flat_map(|b| &b.stmts)
-        .filter(|s| matches!(s, Stmt::Call { ret: Some(_), .. }))
+        .filter(|s| matches!(s, Stmt::Call { target, name, .. }
+            if !(name.is_some() && matches!(target, Expr::Reg(_)))))
         .count();
 
     let raw_conditions = d
@@ -156,7 +157,12 @@ fn audit_one(bin: &Binary, va: u64, d: &DecompiledFunction) -> FnAudit {
         .blocks
         .iter()
         .flat_map(|b| &b.stmts)
-        .filter(|s| matches!(s, Stmt::Branch { cond: Expr::Raw(_), .. }))
+        .filter(|s| match s {
+            Stmt::Branch { cond, .. } => is_unknown(cond),
+            // One path of a condition whose compare sits in several blocks.
+            Stmt::Assign { dst: Expr::Reg(r), src } => r.starts_with("cond_") && is_unknown(src),
+            _ => false,
+        })
         .count();
 
     FnAudit {
@@ -240,4 +246,12 @@ pub fn run(prog: &Program) -> AuditReport {
         0.0
     };
     r
+}
+
+fn is_unknown(e: &Expr) -> bool {
+    match e {
+        Expr::Raw(t) => t.starts_with("__unknown"),
+        Expr::LNot(e) => is_unknown(e),
+        _ => false,
+    }
 }

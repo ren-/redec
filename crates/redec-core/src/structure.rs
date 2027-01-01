@@ -559,6 +559,14 @@ fn negate(e: Expr) -> Expr {
                 BinOp::Uge => BinOp::Ult,
                 BinOp::Ule => BinOp::Ugt,
                 BinOp::Ugt => BinOp::Ule,
+                // The opposite of a comparison that is false for NaN is true for it.
+                BinOp::Fgt => BinOp::FleNan,
+                BinOp::FleNan => BinOp::Fgt,
+                BinOp::Fge => BinOp::FltNan,
+                BinOp::FltNan => BinOp::Fge,
+                BinOp::FeqNan => BinOp::FneNum,
+                BinOp::FneNum => BinOp::FeqNan,
+                BinOp::Flt | BinOp::Fle => return Expr::LNot(Box::new(Expr::Bin { op, l, r })),
                 other => other,
             };
             Expr::Bin { op: flipped, l, r }

@@ -3,6 +3,7 @@
 //! string/name resolution and xrefs for free, and the parallel whole-binary
 //! decompile reuses all of it.
 
+use crate::clobber::ClobberCache;
 use crate::func::{self, FuncSource, Function};
 use crate::loader::Binary;
 use crate::resolve::Resolver;
@@ -23,6 +24,7 @@ pub struct Program {
     pub funcs: Vec<Function>,
     /// (start, end, owning function) for every chunk, sorted by start.
     chunks: Vec<(u64, u64, u64)>,
+    clobbers: ClobberCache,
 }
 
 impl Program {
@@ -74,6 +76,7 @@ impl Program {
             xref,
             funcs,
             chunks,
+            clobbers: ClobberCache::default(),
         })
     }
 
@@ -82,6 +85,7 @@ impl Program {
             strings: Some(&self.strings),
             names: Some(&self.names),
             image_base: self.bin.image_base,
+            clobbers: Some(&self.clobbers),
         }
     }
 

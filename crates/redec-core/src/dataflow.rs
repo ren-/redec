@@ -4,6 +4,7 @@
 //! passes are conservative: when a transform can't be proven safe it is skipped,
 //! so output stays correct.
 
+use crate::clobber;
 use crate::ir::{Expr, Stmt};
 use crate::lift::{Dropped, LiftedBlock, LiftedFunction, RetKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -18,6 +19,14 @@ const SAVED_XMM: [&str; 10] = [
 const CALL_CLOBBERS: [&str; 13] = [
     "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
 ];
+/// The same registers as [`clobber::Set`] bits.
+const CLOBBER_BITS: [clobber::Set; 13] = {
+    use clobber::{gpr, xmm};
+    [
+        gpr(0), gpr(1), gpr(2), gpr(8), gpr(9), gpr(10), gpr(11), xmm(0), xmm(1), xmm(2), xmm(3),
+        xmm(4), xmm(5),
+    ]
+};
 /// First stack argument, relative to rsp at the call (after the shadow space).
 const FIRST_STACK_ARG: i64 = 0x20;
 /// How far propagation looks ahead, which keeps huge blocks linear.
@@ -165,6 +174,15 @@ pub fn optimize(func: &mut LiftedFunction) {
         }
         if !changed {
             break;
+        }
+    }
+
+    // A callee that touches neither rax nor xmm0 returns nothing.
+    for s in func.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+        if let Stmt::Call { ret, clobbers, .. } = s {
+            if *clobbers & (clobber::RAX | clobber::XMM0) == 0 {
+                *ret = None;
+            }
         }
     }
 }
@@ -390,48 +408,164 @@ fn stmt_stack(s: &Stmt, out: &mut Vec<i64>) {
     }
 }
 
-/// Substitute `reg` (by canonical identity) with `val` everywhere in `e`.
-pub(crate) fn subst(e: &mut Expr, reg: &str, val: &Expr) {
+/// Bytes a register name covers; 8 for names the lifter made up.
+pub(crate) fn reg_bytes(r: &str) -> u8 {
+    match r {
+        "al" | "bl" | "cl" | "dl" | "ah" | "bh" | "ch" | "dh" | "sil" | "dil" | "bpl" | "spl" => 1,
+        "ax" | "bx" | "cx" | "dx" | "si" | "di" | "bp" | "sp" => 2,
+        "eax" | "ebx" | "ecx" | "edx" | "esi" | "edi" | "ebp" | "esp" => 4,
+        _ => {
+            let b = r.as_bytes();
+            if b.len() < 3 || b[0] != b'r' || !b[1].is_ascii_digit() || b.contains(&b'_') {
+                return 8;
+            }
+            match b[b.len() - 1] {
+                b'd' => 4,
+                b'w' => 2,
+                b'b' | b'l' => 1,
+                _ => 8,
+            }
+        }
+    }
+}
+
+/// The low `size` bytes of a constant.
+pub(crate) fn part_imm(v: i64, size: u8) -> i64 {
+    let shift = 64 - 8 * size as u32;
+    ((v as u64) << shift >> shift) as i64
+}
+
+/// The name of the low `size` bytes of a GPR.
+fn part_name(r: &str, size: u8) -> Option<String> {
+    let full = canon(r);
+    let col = match size {
+        4 => 0,
+        2 => 1,
+        1 => 2,
+        _ => return None,
+    };
+    Some(match full {
+        "?" => return None,
+        "rax" => ["eax", "ax", "al"][col].into(),
+        "rbx" => ["ebx", "bx", "bl"][col].into(),
+        "rcx" => ["ecx", "cx", "cl"][col].into(),
+        "rdx" => ["edx", "dx", "dl"][col].into(),
+        "rsi" => ["esi", "si", "sil"][col].into(),
+        "rdi" => ["edi", "di", "dil"][col].into(),
+        "rbp" => ["ebp", "bp", "bpl"][col].into(),
+        "rsp" => ["esp", "sp", "spl"][col].into(),
+        _ => format!("{full}{}", ["d", "w", "l"][col]),
+    })
+}
+
+/// Upper bound on the bytes the value of `e` can occupy, unsigned.
+pub(crate) fn value_bytes(e: &Expr) -> u8 {
     match e {
-        Expr::Reg(r) if key(r) == reg => *e = val.clone(),
-        Expr::Mem { addr, .. } => subst(addr, reg, val),
+        Expr::Imm(v) => match *v as u64 {
+            0..=0xff => 1,
+            0x100..=0xffff => 2,
+            0x1_0000..=0xffff_ffff => 4,
+            _ => 8,
+        },
+        Expr::Mem { size, .. } => *size & !crate::ir::FLOAT,
+        Expr::Reg(r) => reg_bytes(r),
+        Expr::Func { name, .. } => match *name {
+            "(uint8_t)" => 1,
+            "(uint16_t)" => 2,
+            "(uint32_t)" | "__umulh32" => 4,
+            "isunordered" | "__sub_overflow" | "__add_overflow" | "__mul_overflow" => 1,
+            _ => 8,
+        },
+        Expr::Bin { op, .. } if op.is_cmp() => 1,
+        Expr::Bin { op: crate::ir::BinOp::And, l, r } => {
+            value_bytes(l).min(value_bytes(r))
+        }
+        Expr::Bin { op: crate::ir::BinOp::Shr, l, .. } => value_bytes(l),
+        Expr::LNot(_) => 1,
+        Expr::Ternary { a, b, .. } => value_bytes(a).max(value_bytes(b)),
+        _ => 8,
+    }
+}
+
+/// `val`, which was written to `written`, as a read of `read` sees it.
+fn as_read(val: &Expr, written: &str, read: &str) -> Expr {
+    if read.contains("mm") || matches!(val, Expr::Str(_) | Expr::Sym(_) | Expr::StackAddr(_)) {
+        return val.clone();
+    }
+    if matches!(read, "ah" | "bh" | "ch" | "dh") {
+        if written == read {
+            return val.clone();
+        }
+        let shifted = Expr::Bin {
+            op: crate::ir::BinOp::Shr,
+            l: Box::new(val.clone()),
+            r: Box::new(Expr::Imm(8)),
+        };
+        return Expr::cast(false, 1, shifted);
+    }
+    let (w, r) = (reg_bytes(written), reg_bytes(read));
+    if w == 8 && r == 8 {
+        return val.clone();
+    }
+    let n = w.min(r);
+    if let Expr::Imm(v) = val {
+        return Expr::Imm(part_imm(*v, n));
+    }
+    if value_bytes(val) <= n {
+        return val.clone();
+    }
+    if let Expr::Reg(name) = val {
+        if let Some(part) = part_name(name, n) {
+            return Expr::Reg(part);
+        }
+    }
+    Expr::cast(false, n, val.clone())
+}
+
+/// Substitute `reg` (by canonical identity) with `val` everywhere in `e`. `val`
+/// was written to the register name `written`; a read of another width gets a
+/// cast.
+pub(crate) fn subst(e: &mut Expr, reg: &str, val: &Expr, written: &str) {
+    match e {
+        Expr::Reg(r) if key(r) == reg => *e = as_read(val, written, r),
+        Expr::Mem { addr, .. } => subst(addr, reg, val, written),
         Expr::Bin { l, r, .. } => {
-            subst(l, reg, val);
-            subst(r, reg, val);
+            subst(l, reg, val, written);
+            subst(r, reg, val, written);
         }
-        Expr::Un { e, .. } | Expr::LNot(e) => subst(e, reg, val),
-        Expr::Field { base, .. } => subst(base, reg, val),
+        Expr::Un { e, .. } | Expr::LNot(e) => subst(e, reg, val, written),
+        Expr::Field { base, .. } => subst(base, reg, val, written),
         Expr::Ternary { cond, a, b } => {
-            subst(cond, reg, val);
-            subst(a, reg, val);
-            subst(b, reg, val);
+            subst(cond, reg, val, written);
+            subst(a, reg, val, written);
+            subst(b, reg, val, written);
         }
-        Expr::Func { args, .. } => args.iter_mut().for_each(|a| subst(a, reg, val)),
+        Expr::Func { args, .. } => args.iter_mut().for_each(|a| subst(a, reg, val, written)),
         _ => {}
     }
 }
 
-fn subst_stmt(s: &mut Stmt, reg: &str, val: &Expr) {
+pub(crate) fn subst_stmt(s: &mut Stmt, reg: &str, val: &Expr, written: &str) {
     match s {
         Stmt::Assign { dst, src } => {
             if let Expr::Mem { addr, .. } = dst {
-                subst(addr, reg, val);
+                subst(addr, reg, val, written);
             }
-            subst(src, reg, val);
+            subst(src, reg, val, written);
         }
         Stmt::Store { addr, src, .. } => {
-            subst(addr, reg, val);
-            subst(src, reg, val);
+            subst(addr, reg, val, written);
+            subst(src, reg, val, written);
         }
         Stmt::Call { target, args, .. } => {
-            subst(target, reg, val);
+            subst(target, reg, val, written);
             for a in args {
-                subst(a, reg, val);
+                subst(a, reg, val, written);
             }
         }
-        Stmt::Branch { cond, .. } => subst(cond, reg, val),
-        Stmt::Switch { value, .. } => subst(value, reg, val),
-        Stmt::Return(Some(e)) => subst(e, reg, val),
+        Stmt::Branch { cond, .. } => subst(cond, reg, val, written),
+        Stmt::Switch { value, .. } => subst(value, reg, val, written),
+        Stmt::Return(Some(e)) => subst(e, reg, val, written),
         _ => {}
     }
 }
@@ -445,7 +579,11 @@ fn for_each_def(s: &Stmt, f: &mut dyn FnMut(&str)) {
         // Inline string operations have no result; the lifter states what they
         // do to their registers in separate assignments.
         Stmt::Call { ret: None, .. } => {}
-        Stmt::Call { .. } => CALL_CLOBBERS.iter().for_each(|r| f(r)),
+        Stmt::Call { clobbers, .. } => CALL_CLOBBERS
+            .iter()
+            .zip(CLOBBER_BITS)
+            .filter(|(_, bit)| clobbers & bit != 0)
+            .for_each(|(r, _)| f(r)),
         Stmt::Asm { defs, .. } => defs.iter().for_each(|r| f(key(r))),
         _ => {}
     }
@@ -932,7 +1070,19 @@ fn settle_values(func: &mut LiftedFunction, graph: &Graph, intern: &Interner) {
     // Low bits: an unread write reaches here. `ANY` bits: some write does.
     let step = |s: &Stmt, lost: u32, mut st: u32| {
         match s {
-            Stmt::Call { ret: Some(_), .. } => return RAX << ANY | RAX_FULL,
+            Stmt::Call { ret: Some(_), clobbers, .. } => {
+                // What an earlier write left in a register the callee does not
+                // touch is still there.
+                let mut keep = 0;
+                if clobbers & clobber::RAX == 0 {
+                    keep |= RAX | RAX << ANY | RAX_FULL;
+                }
+                if clobbers & clobber::XMM0 == 0 {
+                    keep |= XMM0 | XMM0 << ANY;
+                }
+                let result = if clobbers & clobber::RAX != 0 { RAX << ANY | RAX_FULL } else { 0 };
+                return st & keep | result;
+            }
             Stmt::Assign {
                 dst: Expr::Reg(r), ..
             } => {
@@ -1052,6 +1202,9 @@ fn settle_values(func: &mut LiftedFunction, graph: &Graph, intern: &Interner) {
         (false, true) => RetKind::Float,
         (false, false) => RetKind::Void,
     };
+    if sure == 0 && (ints || floats) {
+        func.notes.push("may return nothing: what is returned also has another use".into());
+    }
     if func.ret == RetKind::Either {
         func.limitations
             .push("the return value is in rax or xmm0; the code does not say which".into());
@@ -1077,9 +1230,9 @@ fn name_call_results(b: &mut LiftedBlock, live_out: &Bits, intern: &Interner) {
     let mut live = live_out.clone();
     let is_live = |live: &Bits, r: &str| intern.get(r).is_some_and(|id| live.contains(id));
     for s in b.stmts.iter_mut().rev() {
-        if let Stmt::Call { ret: Some(ret), .. } = s {
-            if is_live(&live, "xmm0") {
-                *ret = if is_live(&live, "rax") {
+        if let Stmt::Call { ret: Some(ret), clobbers, .. } = s {
+            if *clobbers & clobber::XMM0 != 0 && is_live(&live, "xmm0") {
+                *ret = if *clobbers & clobber::RAX != 0 && is_live(&live, "rax") {
                     Expr::either(ret.clone(), Expr::reg("xmm0"))
                 } else {
                     Expr::reg("xmm0")
@@ -1116,7 +1269,7 @@ fn propagate(
             // A partial write can only replace a read of that same part.
             let fits = |u: usize| !is_partial_reg(&name) || reads_only_as(&b.stmts[u], reg, &name);
             if let Some(u) = single_use(&b.stmts, i, reg, &val, live_out, intern).filter(|&u| fits(u)) {
-                subst_stmt(&mut b.stmts[u], reg, &val);
+                subst_stmt(&mut b.stmts[u], reg, &val, &name);
                 moved.push((b.ips[i], b.ips[u]));
                 b.stmts.remove(i);
                 b.ips.remove(i);

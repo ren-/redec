@@ -3,9 +3,10 @@
 //! ops => float, assigned a string => char*), detects parameters and the return
 //! type from the x64 convention, and canonicalizes sub-registers to one variable.
 
-use crate::dataflow::{canon, is_partial_reg};
+use crate::dataflow::{canon, is_partial_reg, reg_bytes};
 use crate::ir::{stack_name, BinOp, Expr, Stmt};
 use crate::lift::{LiftedFunction, RetKind};
+use crate::widths;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, PartialEq, Debug)]
@@ -40,6 +41,8 @@ impl Ty {
             1 => Ty::Uint(1),
             2 => Ty::Uint(2),
             4 => Ty::Uint(4),
+            0x84 => Ty::Float(4),
+            0x88 => Ty::Float(8),
             _ => Ty::Uint(8),
         }
     }
@@ -132,10 +135,25 @@ pub fn analyze(func: &mut LiftedFunction) -> TypeInfo {
     }
     structs.sort_by(|a, b| a.name.cmp(&b.name));
 
+    // A 32-bit variable whose sign nothing tells is unsigned if that saves casts.
+    for r in widths::read_as_unsigned(func, &var_ty) {
+        if ev.get(&r).is_some_and(|e| e.signed.is_none()) {
+            var_ty.insert(r, Ty::Uint(4));
+        }
+    }
+    let narrow_ret = widths::make_explicit(func, &var_ty);
+
     // Rewrite clean field accesses to base->field_off.
+    let fields = Fields {
+        sizes: ev
+            .iter()
+            .filter(|(reg, _)| struct_regs.contains(*reg))
+            .map(|(reg, e)| (reg.clone(), e.fields.clone()))
+            .collect(),
+    };
     for b in &mut func.blocks {
         for s in &mut b.stmts {
-            rewrite_fields(s, &struct_regs);
+            fields.stmt(s);
         }
     }
 
@@ -162,7 +180,11 @@ pub fn analyze(func: &mut LiftedFunction) -> TypeInfo {
     let ret = match func.ret {
         _ if !returns_value => Ty::Void,
         RetKind::Float => var_ty.get("xmm0").cloned().unwrap_or(Ty::Float(4)),
-        _ => var_ty.get("rax").cloned().unwrap_or(Ty::Int(8)),
+        _ => match (narrow_ret, var_ty.get("rax")) {
+            (Some(t), _) => t,
+            (None, Some(t @ (Ty::Ptr | Ty::Str | Ty::StructPtr(_) | Ty::Uint(8)))) => t.clone(),
+            _ => Ty::Int(8),
+        },
     };
 
     // Locals: everything else used, except the stack pointer and the params.
@@ -187,8 +209,16 @@ pub fn analyze(func: &mut LiftedFunction) -> TypeInfo {
             stmt_slots(s, &mut slots);
         }
     }
-    for (off, size) in slots {
-        locals.push((stack_name(off), Ty::scalar_for(size)));
+    for (off, size) in &mut slots {
+        // Only its address is known.
+        if *size == 0 {
+            *size = 8;
+        }
+        locals.push((stack_name(*off), Ty::scalar_for(*size)));
+    }
+    // An access of another size than the declared one says so.
+    for s in func.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+        slot_sizes(s, &slots);
     }
 
     // Canonicalize register names in the IR for consistent output.
@@ -211,11 +241,15 @@ pub fn analyze(func: &mut LiftedFunction) -> TypeInfo {
 fn stmt_slots(s: &Stmt, out: &mut BTreeMap<i64, u8>) {
     let mut note = |o: i64, size: u8| {
         let e = out.entry(o).or_insert(size);
-        *e = (*e).max(size);
+        // A float mark only holds when nothing wider is there.
+        let plain = crate::ir::FLOAT - 1;
+        if size & plain > *e & plain {
+            *e = size;
+        }
     };
     fn walk(e: &Expr, note: &mut dyn FnMut(i64, u8)) {
         match e {
-            Expr::StackAddr(o) => note(*o, 8),
+            Expr::StackAddr(o) => note(*o, 0),
             Expr::Mem { addr, size } => match addr.as_ref() {
                 Expr::StackAddr(o) => note(*o, *size),
                 other => walk(other, note),
@@ -258,6 +292,59 @@ fn stmt_slots(s: &Stmt, out: &mut BTreeMap<i64, u8>) {
     }
 }
 
+fn slot_sizes(s: &mut Stmt, slots: &BTreeMap<i64, u8>) {
+    let explicit = |addr: &mut Expr, size: u8| {
+        if let Expr::StackAddr(o) = addr {
+            if slots.get(o).is_some_and(|&n| n != size) {
+                *addr = Expr::func("(char *)", vec![addr.clone()]);
+            }
+        }
+    };
+    if let Stmt::Store { addr, size, .. } = s {
+        explicit(addr, *size);
+    }
+    each_expr_mut(s, &mut |e| {
+        if let Expr::Mem { addr, size } = e {
+            explicit(addr, *size);
+        }
+    });
+}
+
+/// Visit every expression of a statement, outermost first.
+fn each_expr_mut(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
+    fn walk(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+        f(e);
+        match e {
+            Expr::Mem { addr: e, .. } | Expr::Un { e, .. } | Expr::LNot(e) | Expr::Field { base: e, .. } => {
+                walk(e, f)
+            }
+            Expr::Bin { l, r, .. } => {
+                walk(l, f);
+                walk(r, f);
+            }
+            Expr::Ternary { cond, a, b } => {
+                walk(cond, f);
+                walk(a, f);
+                walk(b, f);
+            }
+            Expr::Func { args, .. } => args.iter_mut().for_each(|a| walk(a, f)),
+            _ => {}
+        }
+    }
+    match s {
+        Stmt::Assign { dst: a, src: b } | Stmt::Store { addr: a, src: b, .. } => {
+            walk(a, f);
+            walk(b, f);
+        }
+        Stmt::Call { target, args, .. } => {
+            walk(target, f);
+            args.iter_mut().for_each(|a| walk(a, f));
+        }
+        Stmt::Branch { cond: e, .. } | Stmt::Switch { value: e, .. } | Stmt::Return(Some(e)) => walk(e, f),
+        _ => {}
+    }
+}
+
 pub(crate) fn field_name(off: i64) -> String {
     if off < 0 {
         format!("field_m{:x}", -off)
@@ -266,88 +353,68 @@ pub(crate) fn field_name(off: i64) -> String {
     }
 }
 
-/// Replace `*(T*)(reg + const)` with `reg->field_off` for struct-typed registers.
-fn rewrite_fields(s: &mut Stmt, struct_regs: &BTreeSet<String>) {
-    match s {
-        Stmt::Assign { dst, src } => {
-            rewrite_fields_expr(dst, struct_regs);
-            rewrite_fields_expr(src, struct_regs);
-        }
-        Stmt::Store { .. } => {
-            // Store carries addr/size separately; handled via the dst path when the
-            // store target is a field (see below).
-            rewrite_store(s, struct_regs);
-        }
-        Stmt::Call {
-            target, args, ret, ..
-        } => {
-            rewrite_fields_expr(target, struct_regs);
-            if let Some(r) = ret {
-                rewrite_fields_expr(r, struct_regs);
-            }
-            for a in args {
-                rewrite_fields_expr(a, struct_regs);
-            }
-        }
-        Stmt::Branch { cond, .. } => rewrite_fields_expr(cond, struct_regs),
-        Stmt::Switch { value, .. } => rewrite_fields_expr(value, struct_regs),
-        Stmt::Return(Some(e)) => rewrite_fields_expr(e, struct_regs),
-        _ => {}
-    }
+/// Field sizes of the registers that hold struct pointers.
+struct Fields {
+    sizes: HashMap<String, BTreeMap<i64, u8>>,
 }
 
-/// A store whose address is a struct field becomes `reg->field = src`.
-fn rewrite_store(s: &mut Stmt, struct_regs: &BTreeSet<String>) {
-    if let Stmt::Store { addr, src, .. } = s {
-        rewrite_fields_expr(src, struct_regs);
-        if let Some((base, off)) = field_access(addr) {
-            if struct_regs.contains(&canon_name(base)) {
-                let field = Expr::Field {
-                    base: Box::new(Expr::Reg(base.to_string())),
-                    field: field_name(off),
-                };
-                *s = Stmt::Assign {
-                    dst: field,
-                    src: src.clone(),
-                };
+impl Fields {
+    /// `base->field` for an access of exactly the field's size.
+    fn field(&self, addr: &Expr, size: u8) -> Option<Expr> {
+        let (base, off) = field_access(addr)?;
+        (self.sizes.get(&canon_name(base))?.get(&off) == Some(&size)).then(|| Expr::Field {
+            base: Box::new(Expr::Reg(base.to_string())),
+            field: field_name(off),
+        })
+    }
+
+    fn stmt(&self, s: &mut Stmt) {
+        if let Stmt::Store { addr, size, src } = s {
+            if let Some(dst) = self.field(addr, *size) {
+                self.expr(src);
+                *s = Stmt::Assign { dst, src: src.clone() };
                 return;
             }
         }
-        rewrite_fields_expr(addr, struct_regs);
+        match s {
+            Stmt::Assign { dst: a, src: b } | Stmt::Store { addr: a, src: b, .. } => {
+                self.expr(a);
+                self.expr(b);
+            }
+            Stmt::Call { target, args, .. } => {
+                self.expr(target);
+                args.iter_mut().for_each(|a| self.expr(a));
+            }
+            Stmt::Branch { cond: e, .. } | Stmt::Switch { value: e, .. } | Stmt::Return(Some(e)) => {
+                self.expr(e)
+            }
+            _ => {}
+        }
     }
-}
 
-fn rewrite_fields_expr(e: &mut Expr, struct_regs: &BTreeSet<String>) {
-    // Replace a matching Mem node in place.
-    if let Expr::Mem { addr, .. } = e {
-        if let Some((base, off)) = field_access(addr) {
-            if struct_regs.contains(&canon_name(base)) {
-                *e = Expr::Field {
-                    base: Box::new(Expr::Reg(base.to_string())),
-                    field: field_name(off),
-                };
+    fn expr(&self, e: &mut Expr) {
+        if let Expr::Mem { addr, size } = e {
+            if let Some(f) = self.field(addr, *size) {
+                *e = f;
                 return;
             }
         }
-    }
-    // Otherwise recurse.
-    match e {
-        Expr::Mem { addr, .. } => rewrite_fields_expr(addr, struct_regs),
-        Expr::Bin { l, r, .. } => {
-            rewrite_fields_expr(l, struct_regs);
-            rewrite_fields_expr(r, struct_regs);
+        match e {
+            Expr::Mem { addr: e, .. } | Expr::Un { e, .. } | Expr::LNot(e) | Expr::Field { base: e, .. } => {
+                self.expr(e)
+            }
+            Expr::Bin { l, r, .. } => {
+                self.expr(l);
+                self.expr(r);
+            }
+            Expr::Ternary { cond, a, b } => {
+                self.expr(cond);
+                self.expr(a);
+                self.expr(b);
+            }
+            Expr::Func { args, .. } => args.iter_mut().for_each(|a| self.expr(a)),
+            _ => {}
         }
-        Expr::Un { e, .. } | Expr::LNot(e) => rewrite_fields_expr(e, struct_regs),
-        Expr::Field { base, .. } => rewrite_fields_expr(base, struct_regs),
-        Expr::Ternary { cond, a, b } => {
-            rewrite_fields_expr(cond, struct_regs);
-            rewrite_fields_expr(a, struct_regs);
-            rewrite_fields_expr(b, struct_regs);
-        }
-        Expr::Func { args, .. } => {
-            args.iter_mut().for_each(|a| rewrite_fields_expr(a, struct_regs))
-        }
-        _ => {}
     }
 }
 
@@ -447,28 +514,7 @@ fn collect_expr(e: &Expr, ev: &mut HashMap<String, Evidence>) {
             }
             collect_expr(addr, ev);
         }
-        Expr::Bin { op, l, r } => {
-            if op.is_cmp() {
-                let signed = matches!(
-                    op,
-                    BinOp::Slt | BinOp::Sle | BinOp::Sgt | BinOp::Sge
-                );
-                let unsigned = matches!(
-                    op,
-                    BinOp::Ult | BinOp::Ule | BinOp::Ugt | BinOp::Uge
-                );
-                if signed || unsigned {
-                    for side in [l.as_ref(), r.as_ref()] {
-                        if let Expr::Reg(rr) = side {
-                            note(ev, rr, |e| {
-                                if e.signed.is_none() {
-                                    e.signed = Some(signed);
-                                }
-                            });
-                        }
-                    }
-                }
-            }
+        Expr::Bin { l, r, .. } => {
             collect_expr(l, ev);
             collect_expr(r, ev);
         }
@@ -479,7 +525,24 @@ fn collect_expr(e: &Expr, ev: &mut HashMap<String, Evidence>) {
             collect_expr(a, ev);
             collect_expr(b, ev);
         }
-        Expr::Func { args, .. } => args.iter().for_each(|a| collect_expr(a, ev)),
+        Expr::Func { name, args } => {
+            // The lifter states the signedness of every operation that has one.
+            let cast = match *name {
+                "(int32_t)" => Some((4, true)),
+                "(uint32_t)" => Some((4, false)),
+                "(int64_t)" => Some((8, true)),
+                "(uint64_t)" => Some((8, false)),
+                _ => None,
+            };
+            if let (Some((size, signed)), [Expr::Reg(r)]) = (cast, args.as_slice()) {
+                if reg_bytes(r) == size {
+                    note(ev, r, |e| {
+                        e.signed.get_or_insert(signed);
+                    });
+                }
+            }
+            args.iter().for_each(|a| collect_expr(a, ev));
+        }
         _ => {}
     }
 }

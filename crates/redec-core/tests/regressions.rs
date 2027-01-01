@@ -283,66 +283,11 @@ const FLOAT_CALL_RESULT: &[u8] = &[
     0xe8, 0xfb, 0x07, 0x00, 0x00, 0xf3, 0x0f, 0x59, 0xc1, 0xc3,
 ];
 
-use redec_core::func::{discover, Function};
-use redec_core::loader::{Binary, Section};
-use redec_core::{decompile_function, Arch, DecompiledFunction, Resolver};
-use std::collections::{HashMap, HashSet};
-
-const BASE: u64 = 0x1_4000_0000;
-const TEXT: u64 = BASE + 0x1000;
-const RDATA: u64 = BASE + 0x2000;
-
-/// A minimal x64 image: code at the given addresses, plus `.rdata`.
-fn image(code: &[(u64, &[u8])], rdata: &[u8], roots: &[(u64, u64)]) -> Binary {
-    let mut text = vec![0xccu8; 0x1000];
-    let mut pdata = Vec::new();
-    for (va, bytes) in code {
-        let at = (*va - TEXT) as usize;
-        text[at..at + bytes.len()].copy_from_slice(bytes);
-        pdata.push((*va, *va + bytes.len() as u64));
-    }
-    pdata.sort_unstable();
-    Binary {
-        path: "fixture".into(),
-        arch: Arch::X64,
-        image_base: BASE,
-        entry: 0,
-        sections: vec![
-            Section {
-                name: ".text".into(),
-                va: TEXT,
-                size: 0x1000,
-                executable: true,
-                data: text,
-            },
-            Section {
-                name: ".rdata".into(),
-                va: RDATA,
-                size: rdata.len() as u64,
-                executable: false,
-                data: rdata.to_vec(),
-            },
-        ],
-        symbols: Vec::new(),
-        pdata,
-        imports: Vec::new(),
-        chunk_roots: roots.iter().copied().collect::<HashMap<_, _>>(),
-        noreturn_slots: HashSet::new(),
-    }
-}
-
-fn function(bin: &Binary, va: u64) -> Function {
-    discover(bin, None)
-        .into_iter()
-        .find(|f| f.va == va)
-        .expect("function discovered")
-}
-
-fn decompile(code: &[u8]) -> DecompiledFunction {
-    let bin = image(&[(TEXT, code)], &[], &[]);
-    let f = function(&bin, TEXT);
-    decompile_function(&bin, &f, &Resolver::none())
-}
+mod common;
+use common::*;
+use redec_core::account;
+use redec_core::func::discover;
+use redec_core::{decompile_function, Resolver};
 
 fn assert_has(c: &str, needle: &str) {
     assert!(c.contains(needle), "missing `{needle}` in:\n{c}");
@@ -370,7 +315,7 @@ fn argument_is_not_rewritten_after_its_input_changes() {
 #[test]
 fn division_remainder_uses_the_original_dividend() {
     let c = decompile(DIV_REMAINDER).structured_c;
-    assert_has(&c, "(rax % rsi)");
+    assert_has(&c, "__urem_wide(rdx, rax, rsi)");
     assert_lacks(&c, "/ rsi) % rsi");
 }
 
@@ -502,8 +447,8 @@ fn chained_chunk_belongs_to_its_root() {
 #[test]
 fn compare_keeps_its_original_operand() {
     let c = decompile(FLAGS_STALE).structured_c;
-    assert_has(&c, "cmp_rcx = rcx;");
-    assert_has(&c, "(cmp_rcx == 5)");
+    assert_has(&c, "rcx_before = rcx;");
+    assert_has(&c, "(rcx_before == 5)");
     assert_lacks(&c, "(rcx == 5)");
     assert_lacks(&c, "(rdx == 5)");
 }
@@ -553,4 +498,122 @@ fn float_result_of_a_call_is_named() {
     let c = decompile(FLOAT_CALL_RESULT).structured_c;
     assert_has(&c, "xmm0 = sub_140001800(");
     assert_has(&c, "return (xmm0 * xmm1);");
+}
+
+// ---------------------------------------------------------------------------
+// The accounting audit, callees, constants
+// ---------------------------------------------------------------------------
+
+fn lost(bin: &redec_core::loader::Binary, d: &redec_core::DecompiledFunction) -> Vec<String> {
+    let mut counts = account::AccountStats::default();
+    account::check(bin, d, None, &mut counts).iter().map(|l| l.text.clone()).collect()
+}
+
+/// The audit must see a statement that goes missing, whatever removed it.
+#[test]
+fn account_reports_a_removed_statement() {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    let code = assemble(&[
+        Instruction::with2(Code::Mov_r32_rm32, EAX, MemoryOperand::with_base(RCX)).unwrap(),
+        Instruction::with2(Code::Mov_rm32_imm32, MemoryOperand::with_base(RCX), 5).unwrap(),
+        Instruction::with2(Code::Add_rm32_imm8, EAX, 5).unwrap(),
+        Instruction::with(Code::Retnq),
+    ]);
+    let bin = image(&[(TEXT, &code)], &[], &[]);
+    let d = decompile(&code);
+    assert_eq!(lost(&bin, &d), Vec::<String>::new(), "{}", d.structured_c);
+
+    for gone in 0..3 {
+        let mut d = decompile(&code);
+        let ip = d.cfg.blocks[0].insns[gone].va;
+        let b = &mut d.lifted.blocks[0];
+        for i in (0..b.ips.len()).rev() {
+            if b.ips[i] == ip {
+                b.ips.remove(i);
+                b.stmts.remove(i);
+            }
+        }
+        d.lifted.moved.retain(|m| m.0 != ip && m.1 != ip);
+        let lost = lost(&bin, &d);
+        assert!(!lost.is_empty(), "instruction {gone} went missing unnoticed");
+    }
+}
+
+/// What a small callee leaves alone is still there after the call.
+#[test]
+fn value_survives_a_call_that_does_not_touch_it() {
+    use iced_x86::{Code, Instruction, Register::*};
+    let caller = assemble(&[
+        Instruction::with2(Code::Mov_r32_imm32, R10D, 7).unwrap(),
+        Instruction::with_branch(Code::Call_rel32_64, TEXT + 0x800).unwrap(),
+        Instruction::with2(Code::Mov_r32_rm32, EAX, R10D).unwrap(),
+        Instruction::with(Code::Retnq),
+    ]);
+    // mov ecx, 1; ret    and    mov r10d, 1; ret
+    for (callee, kept) in [(&[0xb9u8, 1, 0, 0, 0, 0xc3][..], true), (&[0x41, 0xba, 1, 0, 0, 0, 0xc3], false)] {
+        let bin = image(&[(TEXT, &caller), (TEXT + 0x800, callee)], &[], &[]);
+        let d = decompile_function(&bin, &function(&bin, TEXT), &Resolver::none());
+        assert_eq!(d.structured_c.contains("return 7;"), kept, "{}", d.structured_c);
+        assert_eq!(lost(&bin, &d).len(), 0, "{}", d.structured_c);
+    }
+}
+
+/// A call through the control flow guard dispatcher goes to the address in rax.
+#[test]
+fn guarded_call_names_its_real_target() {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    let code = assemble(&[
+        Instruction::with2(Code::Sub_rm64_imm8, RSP, 0x28).unwrap(),
+        Instruction::with2(Code::Mov_r64_rm64, RAX, MemoryOperand::with_base_displ(RDX, 8)).unwrap(),
+        Instruction::with1(Code::Call_rm64, MemoryOperand::with_base_displ(RIP, RDATA as i64)).unwrap(),
+        Instruction::with2(Code::Add_rm64_imm8, RSP, 0x28).unwrap(),
+        Instruction::with(Code::Retnq),
+    ]);
+    let mut bin = image(&[(TEXT, &code)], &[0; 16], &[]);
+    bin.guard_dispatch = vec![RDATA];
+    let d = decompile_function(&bin, &function(&bin, TEXT), &Resolver::none());
+    assert_has(&d.structured_c, "rax = rdx->field_8(");
+    assert_eq!(lost(&bin, &d).len(), 0);
+}
+
+/// Floats in read-only data print as numbers, sign masks as what they do.
+#[test]
+fn float_constants_and_masks_are_named() {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    let mut rdata = 1.5f32.to_le_bytes().to_vec();
+    rdata.resize(16, 0);
+    rdata.extend(0x7fff_ffffu32.to_le_bytes().repeat(4));
+    rdata.extend(0x8000_0000u32.to_le_bytes().repeat(4));
+    let at = |o: u64| MemoryOperand::with_base_displ(RIP, (RDATA + o) as i64);
+    for (op, offset, text) in [
+        (Code::Mulss_xmm_xmmm32, 0, "(xmm0 * 1.5f)"),
+        (Code::Andps_xmm_xmmm128, 16, "fabs(xmm0)"),
+        (Code::Xorps_xmm_xmmm128, 32, "-(xmm0)"),
+    ] {
+        let code = assemble(&[
+            Instruction::with2(op, XMM0, at(offset)).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        let mut bin = image(&[(TEXT, &code)], &rdata, &[]);
+        let d = decompile_function(&bin, &function(&bin, TEXT), &Resolver::none());
+        assert_has(&d.structured_c, text);
+        // In writable data the value is not known.
+        bin.sections[1].writable = true;
+        let d = decompile_function(&bin, &function(&bin, TEXT), &Resolver::none());
+        assert_lacks(&d.structured_c, text);
+    }
+}
+
+/// Two accesses of different size at one offset cannot share a field.
+#[test]
+fn field_of_another_size_is_spelled_out() {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    let code = assemble(&[
+        Instruction::with2(Code::Mov_r32_rm32, EAX, MemoryOperand::with_base_displ(RCX, 8)).unwrap(),
+        Instruction::with2(Code::Mov_rm8_imm8, MemoryOperand::with_base_displ(RCX, 8), 1).unwrap(),
+        Instruction::with(Code::Retnq),
+    ]);
+    let c = decompile(&code).structured_c;
+    assert_has(&c, "rcx->field_8;");
+    assert_has(&c, "*(uint8_t*)((rcx + 8)) = 1;");
 }

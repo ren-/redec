@@ -9,8 +9,6 @@ pub enum BinOp {
     Add,
     Sub,
     Mul,
-    /// High half of a widening multiply.
-    MulHi,
     Div,
     Rem,
     And,
@@ -30,6 +28,17 @@ pub enum BinOp {
     Ule,
     Ugt,
     Uge,
+    // float comparisons, false when an operand is NaN
+    Flt,
+    Fle,
+    Fgt,
+    Fge,
+    /// True when an operand is NaN.
+    FltNan,
+    FleNan,
+    FeqNan,
+    /// `a != b`, but false when an operand is NaN.
+    FneNum,
 }
 
 impl BinOp {
@@ -39,7 +48,6 @@ impl BinOp {
             Add => "+",
             Sub => "-",
             Mul => "*",
-            MulHi => "*hi",
             Div => "/",
             Rem => "%",
             And => "&",
@@ -50,10 +58,14 @@ impl BinOp {
             Sar => ">>",
             Eq => "==",
             Ne => "!=",
-            Slt | Ult => "<",
-            Sle | Ule => "<=",
-            Sgt | Ugt => ">",
-            Sge | Uge => ">=",
+            Slt | Ult | Flt => "<",
+            Sle | Ule | Fle => "<=",
+            Sgt | Ugt | Fgt => ">",
+            Sge | Uge | Fge => ">=",
+            FltNan => "< /*or NaN*/",
+            FleNan => "<= /*or NaN*/",
+            FeqNan => "== /*or NaN*/",
+            FneNum => "!= /*not NaN*/",
         }
     }
 
@@ -61,10 +73,14 @@ impl BinOp {
         use BinOp::*;
         matches!(
             self,
-            Eq | Ne | Slt | Sle | Sgt | Sge | Ult | Ule | Ugt | Uge
+            Eq | Ne | Slt | Sle | Sgt | Sge | Ult | Ule | Ugt | Uge | Flt | Fle | Fgt | Fge
+                | FltNan | FleNan | FeqNan | FneNum
         )
     }
 }
+
+/// Marks a memory access size as a scalar float (4) or double (8).
+pub const FLOAT: u8 = 0x80;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub enum UnOp {
@@ -83,7 +99,8 @@ pub enum Expr {
     /// Address of a stack slot, as an offset from the stack pointer at function
     /// entry (the return address is at 0, locals are negative).
     StackAddr(i64),
-    /// Memory access: *(sizeN*)(addr).
+    /// Memory access: *(sizeN*)(addr). `size` has [`FLOAT`] set for a scalar
+    /// float or double.
     Mem { addr: Box<Expr>, size: u8 },
     Bin {
         op: BinOp,
@@ -128,6 +145,23 @@ impl Expr {
     pub fn func(name: &'static str, args: Vec<Expr>) -> Expr {
         Expr::Func { name, args }
     }
+    /// `e` read as a signed or unsigned integer of `size` bytes.
+    pub fn cast(signed: bool, size: u8, e: Expr) -> Expr {
+        let name = match (signed, size) {
+            (true, 1) => "(int8_t)",
+            (true, 2) => "(int16_t)",
+            (true, 4) => "(int32_t)",
+            (true, _) => "(int64_t)",
+            (false, 1) => "(uint8_t)",
+            (false, 2) => "(uint16_t)",
+            (false, 4) => "(uint32_t)",
+            (false, _) => "(uint64_t)",
+        };
+        match e {
+            Expr::Func { name: n, .. } if n == name => e,
+            e => Expr::func(name, vec![e]),
+        }
+    }
     pub fn either(a: Expr, b: Expr) -> Expr {
         Expr::func("either", vec![a, b])
     }
@@ -164,6 +198,8 @@ pub enum Stmt {
         also: Vec<&'static str>,
         /// Stack pointer at the call, relative to function entry, when known.
         sp: Option<i64>,
+        /// Volatile registers the callee may change, as a [`crate::clobber::Set`].
+        clobbers: u64,
     },
     /// if (cond) goto target;
     Branch { cond: Expr, target: u64 },

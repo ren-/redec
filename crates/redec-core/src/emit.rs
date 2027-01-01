@@ -161,7 +161,13 @@ pub fn expr_c(e: &Expr) -> String {
             format!("({} ? {} : {})", expr_c(cond), expr_c(a), expr_c(b))
         }
         Expr::Func { name, args } => match args.as_slice() {
-            [one] if name.starts_with('(') => format!("{}({})", name, expr_c(one)),
+            [one] if name.starts_with('(') => match one {
+                Expr::Reg(_) | Expr::Raw(_) | Expr::Bin { .. } | Expr::Field { .. } => {
+                    format!("{}{}", name, expr_c(one))
+                }
+                Expr::Func { name: n, .. } if n.starts_with('(') => format!("{}{}", name, expr_c(one)),
+                _ => format!("{}({})", name, expr_c(one)),
+            },
             _ => format!("{}({})", name, args.iter().map(expr_c).collect::<Vec<_>>().join(", ")),
         },
         Expr::Call { target, name } => match name {
@@ -203,6 +209,8 @@ fn ctype(size: u8) -> &'static str {
         2 => "uint16_t",
         4 => "uint32_t",
         8 => "uint64_t",
+        0x84 => "float",
+        0x88 => "double",
         16 => "__m128",
         _ => "void",
     }

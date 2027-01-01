@@ -39,6 +39,7 @@ pub struct Section {
     pub va: u64,
     pub size: u64,
     pub executable: bool,
+    pub writable: bool,
     #[serde(skip)]
     pub data: Vec<u8>,
 }
@@ -156,6 +157,9 @@ pub struct Binary {
     pub chunk_roots: HashMap<u64, u64>,
     /// IAT slots of imports that never return.
     pub noreturn_slots: HashSet<u64>,
+    /// Slots of the control flow guard dispatchers: a call through one of them
+    /// goes to the address in rax.
+    pub guard_dispatch: Vec<u64>,
 }
 
 impl Binary {
@@ -182,6 +186,12 @@ impl Binary {
                 va: sec.address(),
                 size: sec.size(),
                 executable: sec.kind() == SectionKind::Text,
+                writable: match sec.flags() {
+                    object::SectionFlags::Coff { characteristics } => {
+                        characteristics & object::pe::IMAGE_SCN_MEM_WRITE != 0
+                    }
+                    _ => true,
+                },
                 data,
             });
         }
@@ -199,6 +209,7 @@ impl Binary {
         }
 
         let exceptions = exception_table(arch, &data, &sections, image_base);
+        let guard_dispatch = guard_dispatch_slots(arch, &data, &sections, image_base);
         let pdata = parse_pdata(&exceptions, image_base);
         let imports = parse_imports(arch, &data, image_base);
         let chunk_roots = parse_chunk_roots(&exceptions, &sections, image_base);
@@ -222,6 +233,7 @@ impl Binary {
             imports,
             chunk_roots,
             noreturn_slots,
+            guard_dispatch,
         })
     }
 
@@ -242,6 +254,12 @@ impl Binary {
         Some(&s.data[off..end])
     }
 
+    /// Bytes that cannot change while the program runs.
+    pub fn constant_at(&self, va: u64, len: usize) -> Option<&[u8]> {
+        self.section_at(va).filter(|s| !s.writable)?;
+        self.bytes_at(va, len)
+    }
+
     pub fn text_sections(&self) -> impl Iterator<Item = &Section> {
         self.sections.iter().filter(|s| s.executable)
     }
@@ -252,6 +270,33 @@ impl Binary {
             .find(|s| s.va == va)
             .map(|s| s.name.as_str())
     }
+}
+
+/// Addresses of the guard dispatch pointers named by the load configuration.
+fn guard_dispatch_slots(arch: Arch, data: &[u8], sections: &[Section], image_base: u64) -> Vec<u64> {
+    /// Offsets of GuardCFDispatchFunctionPointer and the two XFG variants in
+    /// IMAGE_LOAD_CONFIG_DIRECTORY64.
+    const FIELDS: [usize; 3] = [0x78, 0x118, 0x120];
+    if arch != Arch::X64 {
+        return Vec::new();
+    }
+    let config = || {
+        let pe = PeFile64::parse(data).ok()?;
+        let (rva, _) = pe.data_directory(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)?.address_range();
+        let va = image_base + rva as u64;
+        let s = sections.iter().find(|s| va >= s.va && va < s.va + s.data.len() as u64)?;
+        let b = s.data.get((va - s.va) as usize..)?;
+        let size = u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize;
+        Some(b.get(..size.min(b.len()))?.to_vec())
+    };
+    let Some(config) = config() else {
+        return Vec::new();
+    };
+    FIELDS
+        .iter()
+        .filter_map(|&at| Some(u64::from_le_bytes(config.get(at..at + 8)?.try_into().ok()?)))
+        .filter(|&va| va > image_base)
+        .collect()
 }
 
 /// Bytes of the PE exception table, found the way the loader finds it: through

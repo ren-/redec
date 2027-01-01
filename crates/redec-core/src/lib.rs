@@ -9,11 +9,13 @@ pub mod arch;
 pub mod audit;
 pub mod bindiff;
 pub mod cfg;
+pub mod clobber;
 pub mod dataflow;
 pub mod disasm;
 pub mod dom;
 pub mod emit;
 pub mod export;
+pub mod flags;
 pub mod func;
 pub mod ir;
 pub mod lift;
@@ -25,6 +27,7 @@ pub mod strings;
 pub mod structure;
 pub mod switch;
 pub mod types;
+mod widths;
 pub mod ue;
 pub mod xref;
 
@@ -83,6 +86,7 @@ pub fn decompile_function(bin: &Binary, f: &Function, res: &resolve::Resolver) -
     }
     let notes: String = limitations
         .iter()
+        .chain(&lifted.notes)
         .map(|l| format!("// redec: {l}\n"))
         .collect();
     DecompiledFunction {
