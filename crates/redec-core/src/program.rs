@@ -110,6 +110,11 @@ impl Program {
             })
     }
 
+    /// The function that holds `va`, also for code between known functions.
+    pub fn function_at(&self, va: u64) -> Function {
+        self.find_function(self.owner(va).unwrap_or(va))
+    }
+
     pub fn decompile(&self, f: &Function) -> DecompiledFunction {
         decompile_function(&self.bin, f, &self.resolver())
     }

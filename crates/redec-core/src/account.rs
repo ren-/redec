@@ -3,11 +3,13 @@
 //! liveness on the instructions themselves, so it does not rely on the lifter
 //! or the cleanup passes being right.
 //!
-//! The calling convention it assumes is careful: a call or tail call reads all
-//! eight argument registers, and a return reads rax and xmm0.
+//! The calling convention it assumes is careful: a call reads every argument
+//! register its callee is not known to ignore, a tail call reads all eight,
+//! and a return reads rax and xmm0.
 
 use crate::clobber::{self, gpr, reg_bit, xmm, ClobberCache, Set};
 use crate::disasm::Flow;
+use crate::ir::{Stmt, FLOAT};
 use crate::lift::through_guard;
 use crate::loader::Binary;
 use crate::program::Program;
@@ -56,6 +58,8 @@ pub enum Reason {
     NotLifted,
     /// The cleanup removed it although something reads the value.
     Removed,
+    /// The C stores fewer bytes.
+    Narrower,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -98,6 +102,8 @@ struct Effects {
     /// Registers written at all.
     writes: Set,
     writes_memory: bool,
+    /// Bytes of a plain store to memory.
+    stored: usize,
     /// Does nothing but write registers, so it is dead when they are.
     pure: bool,
 }
@@ -145,6 +151,7 @@ fn effects(
         kills: 0,
         writes: 0,
         writes_memory: false,
+        stored: 0,
         pure: false,
     };
     let is_call = insn.is_call_near() || insn.is_call_near_indirect();
@@ -219,6 +226,9 @@ fn effects(
                 OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
             )
         });
+    if e.writes_memory && insn.op0_kind() == OpKind::Memory {
+        e.stored = insn.memory_size().size();
+    }
     e.pure = !is_call
         && !e.writes_memory
         && e.writes != 0
@@ -233,7 +243,10 @@ fn effects(
         if through_guard(bin, insn) {
             e.uses |= access_bits(Register::RAX);
         }
-        e.uses |= if callee.cookie_check { with_upper(gpr(1)) } else { ARGS };
+        e.uses |= match callee.cookie_check {
+            true => with_upper(gpr(1)),
+            false => with_upper(clobber::arg_set(callee.reads | callee.may_read)),
+        };
         e.kills = with_upper(callee.clobbers);
         e.writes = 0;
     }
@@ -362,6 +375,14 @@ pub fn check(
             shown.insert(*from);
         }
     }
+    // Bytes the store statements of an instruction write.
+    let mut stored: HashMap<u64, usize> = HashMap::new();
+    for (s, ip) in d.lifted.blocks.iter().flat_map(|b| b.stmts.iter().zip(&b.ips)) {
+        if let Stmt::Store { size, .. } = s {
+            let known = crate::emit::ctype(*size) != "void";
+            *stored.entry(*ip).or_default() += if known { (size & !FLOAT) as usize } else { 0 };
+        }
+    }
     let absorbed: HashSet<u64> = d.lifted.absorbed.iter().copied().collect();
     let mut removed: HashMap<u64, Vec<&str>> = HashMap::new();
     let mut saved: HashSet<u64> = HashSet::new();
@@ -392,6 +413,8 @@ pub fn check(
                 } else if !shown.contains(&e.ip) {
                     let what = if e.writes_memory { "memory".into() } else { reg_text(wanted) };
                     Some((what, Reason::NotLifted))
+                } else if let Some(&n) = stored.get(&e.ip).filter(|&&n| n < e.stored) {
+                    Some((format!("memory, {n} of {} bytes", e.stored), Reason::Narrower))
                 } else {
                     None
                 };

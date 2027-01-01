@@ -14,6 +14,8 @@ pub enum Ty {
     Int(u8),
     Uint(u8),
     Float(u8),
+    /// A whole vector register of this many bytes.
+    Vector(u8),
     Ptr,
     Str,
     Void,
@@ -28,6 +30,7 @@ impl Ty {
             Ty::Uint(n) => format!("uint{}_t", n * 8),
             Ty::Float(4) => "float".into(),
             Ty::Float(_) => "double".into(),
+            Ty::Vector(n) => crate::emit::ctype(*n).into(),
             Ty::Ptr => "void *".into(),
             Ty::Str => "char *".into(),
             Ty::Void => "void".into(),
@@ -43,6 +46,7 @@ impl Ty {
             4 => Ty::Uint(4),
             0x84 => Ty::Float(4),
             0x88 => Ty::Float(8),
+            10 | 16 | 32 | 64 => Ty::Vector(size),
             _ => Ty::Uint(8),
         }
     }
@@ -162,12 +166,13 @@ pub fn analyze(func: &mut LiftedFunction) -> TypeInfo {
         .params
         .iter()
         .map(|r| {
-            let fallback = if r.starts_with("xmm") {
-                Ty::Float(4)
-            } else {
-                Ty::Int(8)
+            // The register may hold whole vectors later; that says nothing about
+            // the parameter.
+            let ty = match var_ty.get(r) {
+                None | Some(Ty::Vector(_)) if r.starts_with("xmm") => Ty::Float(4),
+                t => t.cloned().unwrap_or(Ty::Int(8)),
             };
-            (r.clone(), var_ty.get(r).cloned().unwrap_or(fallback))
+            (r.clone(), ty)
         })
         .collect();
     let param_names: BTreeSet<String> = params.iter().map(|(n, _)| n.clone()).collect();
@@ -179,7 +184,7 @@ pub fn analyze(func: &mut LiftedFunction) -> TypeInfo {
         .any(|s| matches!(s, Stmt::Return(Some(_))));
     let ret = match func.ret {
         _ if !returns_value => Ty::Void,
-        RetKind::Float => var_ty.get("xmm0").cloned().unwrap_or(Ty::Float(4)),
+        RetKind::Float => Ty::Float(4),
         _ => match (narrow_ret, var_ty.get("rax")) {
             (Some(t), _) => t,
             (None, Some(t @ (Ty::Ptr | Ty::Str | Ty::StructPtr(_) | Ty::Uint(8)))) => t.clone(),
@@ -423,6 +428,8 @@ struct Evidence {
     ptr: bool,
     float: bool,
     string: bool,
+    /// Moved to or from memory as a whole vector of this size.
+    vector: u8,
     signed: Option<bool>,
     width: u8,
     /// Constant-offset field accesses: offset -> access size. Populated when the
@@ -434,6 +441,8 @@ impl Evidence {
     fn resolve(&self) -> Ty {
         if self.string {
             Ty::Str
+        } else if self.float && self.vector != 0 {
+            Ty::Vector(self.vector)
         } else if self.float {
             Ty::Float(4)
         } else if self.ptr {
@@ -460,12 +469,21 @@ fn note(ev: &mut HashMap<String, Evidence>, reg: &str, f: impl FnOnce(&mut Evide
     f(e);
 }
 
+fn note_vector(ev: &mut HashMap<String, Evidence>, reg: &str, size: u8) {
+    if size >= 16 && size & crate::ir::FLOAT == 0 {
+        note(ev, reg, |e| e.vector = e.vector.max(size));
+    }
+}
+
 fn collect_stmt(s: &Stmt, ev: &mut HashMap<String, Evidence>) {
     match s {
         Stmt::Assign { dst, src } => {
             if let Expr::Reg(r) = dst {
                 if matches!(src, Expr::Str(_)) {
                     note(ev, r, |e| e.string = true);
+                }
+                if let Expr::Mem { size, .. } = src {
+                    note_vector(ev, r, *size);
                 }
             }
             collect_expr(dst, ev);
@@ -481,6 +499,9 @@ fn collect_stmt(s: &Stmt, ev: &mut HashMap<String, Evidence>) {
             } else {
                 mark_ptr_base(addr, ev);
                 collect_expr(addr, ev);
+            }
+            if let Expr::Reg(r) = src {
+                note_vector(ev, r, *size);
             }
             collect_expr(src, ev);
         }

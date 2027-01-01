@@ -495,6 +495,10 @@ fn next_flags(
             .iter()
             .any(|s| matches!(s, Stmt::Store { .. } | Stmt::Call { .. } | Stmt::Asm { .. }))
     };
+    // No function keeps the flags for its caller.
+    if insn.is_call_near() || insn.is_call_near_indirect() {
+        return None;
+    }
     if insn.rflags_modified() == 0 {
         let mut f = flags?;
         f.touch(&ctx.reg_effects(insn).0, stores());
@@ -662,9 +666,11 @@ fn push_tail_call(out: &mut Vec<Stmt>, target: Expr, name: Option<String>, ret_r
         ret: Some(Expr::reg(ret_reg)),
         args: Vec::new(),
         also: Vec::new(),
+        extra: Vec::new(),
         sp: None,
         clobbers: callee.clobbers,
         reads: callee.reads,
+        may_read: callee.may_read,
     });
     out.push(Stmt::Return(Some(Expr::reg(ret_reg))));
 }
@@ -709,9 +715,11 @@ fn push_string_op(ctx: &LiftCtx, m: Mnemonic, out: &mut Vec<Stmt>) {
         ret: None,
         args: vec![di.clone(), src, cx.clone()],
         also: Vec::new(),
+        extra: Vec::new(),
         sp: None,
         clobbers: 0,
         reads: 0,
+        may_read: 0,
     });
     let bin = |op, l: Expr, r: Expr| Expr::Bin { op, l: Box::new(l), r: Box::new(r) };
     for p in if fill { vec![di] } else { vec![di, si] } {
@@ -1159,9 +1167,11 @@ fn lift_insn(
                 ret: (!cookie).then(|| Expr::reg(ret_reg)),
                 args: if cookie { vec![Expr::reg("rcx")] } else { Vec::new() },
                 also: Vec::new(),
+                extra: Vec::new(),
                 sp: ctx.state.sp,
                 clobbers: callee.clobbers,
                 reads: callee.reads,
+                may_read: callee.may_read,
             });
         }
         Ret => {

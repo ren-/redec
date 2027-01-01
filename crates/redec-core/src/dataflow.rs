@@ -311,11 +311,12 @@ fn each_use(s: &Stmt, f: &mut dyn FnMut(&str)) {
             each_reg(addr, &mut g);
             each_reg(src, &mut g);
         }
-        Stmt::Call { target, args, .. } => {
+        Stmt::Call { target, args, extra, .. } => {
             each_reg(target, &mut g);
             for a in args {
                 each_reg(a, &mut g);
             }
+            extra.iter().for_each(|r| g(r));
         }
         Stmt::Branch { cond, .. } => each_reg(cond, &mut g),
         Stmt::Switch { value, .. } => each_reg(value, &mut g),
@@ -611,11 +612,12 @@ fn stmt_uses(s: &Stmt) -> Vec<String> {
             collect_regs(addr, &mut out);
             collect_regs(src, &mut out);
         }
-        Stmt::Call { target, args, .. } => {
+        Stmt::Call { target, args, extra, .. } => {
             collect_regs(target, &mut out);
             for a in args {
                 collect_regs(a, &mut out);
             }
+            out.extend(extra.iter().map(|r| r.to_string()));
         }
         Stmt::Branch { cond, .. } => collect_regs(cond, &mut out),
         Stmt::Switch { value, .. } => collect_regs(value, &mut out),
@@ -813,8 +815,9 @@ fn arg_bit(reg: &str) -> Option<u32> {
 }
 
 /// What each argument register may hold, one byte of `arg_bit`s per question:
-/// a value written since the last call, the value it had at function entry, or
-/// what the last call left in it.
+/// a value written since the last call, an older one that nothing has changed
+/// (from function entry, or for a call that left it alone), or what the last
+/// call left in it.
 const WRITTEN: u32 = 0;
 const ENTRY: u32 = 8;
 const RESULT: u32 = 16;
@@ -826,7 +829,13 @@ fn step_arg_state(s: &Stmt, mut st: u32) -> u32 {
         }
     };
     match s {
-        Stmt::Call { ret: Some(_), .. } => return 0xff << RESULT,
+        Stmt::Call { ret: Some(_), clobbers, .. } => {
+            // What the callee leaves alone is still there for the next call,
+            // but was not put there for it.
+            let changed = clobber::arg_bits(*clobbers) as u32;
+            let held = (st >> WRITTEN | st >> ENTRY) & !changed & 0xff;
+            return held << ENTRY | (changed | st >> RESULT & 0xff & !changed) << RESULT;
+        }
         Stmt::Assign {
             dst: Expr::Reg(r), ..
         } if is_partial_reg(r) => {
@@ -932,13 +941,30 @@ fn recover_args(func: &mut LiftedFunction, graph: &Graph) {
                 }
             }
 
-            // A parameter of this function that the callee reads is passed on.
+            // An older value that the callee reads is passed on, such as a
+            // parameter of this function.
             let held = reads & before >> ENTRY & !(before >> RESULT) & 0xff;
-            let given = before & 0xff;
-            let free = !(given | given >> 4 | given << 4);
-            let given = given | held & free & !((held & 0xf) << 4);
-            let int = |k: usize| given & (1 << k) != 0;
-            let float = |k: usize| given & (1 << (k + 4)) != 0;
+            let written = before & 0xff;
+            // Where the callee reads one register of a slot, that one counts.
+            let wanted = |k: usize| match (reads >> k & 1, reads >> (k + 4) & 1) {
+                (1, 0) => Some(true),
+                (0, 1) => Some(false),
+                _ => None,
+            };
+            let given = |k: usize, float: bool| {
+                let (own, other) = if float { (k + 4, k) } else { (k, k + 4) };
+                let has = |set: u32, i: usize| set >> i & 1 != 0;
+                has(written, own)
+                    || match wanted(k) {
+                        // If the other one was written, this one still counts.
+                        Some(int) => int != float && (has(held, own) || has(written, other)),
+                        // It reads both: the integer one, unless only the other
+                        // was written.
+                        None => has(held, own) && !has(written, other) && !(float && has(reads, k)),
+                    }
+            };
+            let int = |k: usize| given(k, false);
+            let float = |k: usize| given(k, true);
             let n = if stack_args.is_empty() {
                 (0..4).rev().find(|&k| int(k) || float(k)).map_or(0, |k| k + 1)
             } else {
@@ -966,6 +992,7 @@ fn recover_args(func: &mut LiftedFunction, graph: &Graph) {
                     {
                         FLOAT_ARG_REGS[0]
                     }
+                    (false, false) if wanted(k) == Some(false) => FLOAT_ARG_REGS[k],
                     (false, false) => ARG_REGS[k],
                 };
                 new_args.push(Expr::reg(reg));
@@ -1145,13 +1172,24 @@ fn settle_values(func: &mut LiftedFunction, graph: &Graph, intern: &Interner) {
         for i in 0..b.stmts.len() {
             let lost = lost_at(bi, i, &mut next);
             match &mut b.stmts[i] {
-                Stmt::Call { args, also, .. } if !also.is_empty() => {
+                Stmt::Call { args, also, extra, reads, may_read, .. } if !also.is_empty() => {
                     let pairs = std::mem::take(also);
                     for p in pairs.chunks(2) {
                         let (int, float) = (p[0], p[1]);
                         let has = |r: &str| tracked_bit(r).is_some_and(|b| st & b != 0);
                         let k = ARG_REGS.iter().position(|r| *r == int).unwrap_or(0);
                         args[k] = match (has(int), has(float)) {
+                            // The callee reads one of them.
+                            (i, f) if (*reads >> k ^ *reads >> (k + 4)) & 1 != 0 => {
+                                let (arg, other, at, unread) = match *reads >> k & 1 {
+                                    1 => (int, float, k + 4, f),
+                                    _ => (float, int, k, i),
+                                };
+                                if unread && *may_read >> at & 1 != 0 {
+                                    extra.push(other);
+                                }
+                                Expr::reg(arg)
+                            }
                             (true, true) => Expr::either(Expr::reg(int), Expr::reg(float)),
                             (false, true) => {
                                 also.push(int);
@@ -1340,7 +1378,13 @@ fn single_use(
         if n > 0 {
             let partial_self = matches!(s, Stmt::Assign { dst: Expr::Reg(r), .. }
                 if is_partial_reg(r) && key(r) == reg);
-            if found.is_some() || n != 1 || partial_self || matches!(s, Stmt::Asm { .. }) {
+            // These name a register instead of a value.
+            let by_name = match s {
+                Stmt::Asm { .. } => true,
+                Stmt::Call { extra, .. } => extra.contains(&reg),
+                _ => false,
+            };
+            if found.is_some() || n != 1 || partial_self || by_name {
                 return None;
             }
             found = Some(j);

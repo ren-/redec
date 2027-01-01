@@ -127,9 +127,16 @@ impl Match {
         };
         let mut s = match self.sure {
             Sure::NotFound => format!("{:#x} -> not found\n", self.old),
+            // The function is known, the place inside it is not.
+            _ if self.new.is_none() => match (self.function, self.new_function) {
+                (Some(f), Some(to)) => {
+                    format!("{:#x} -> not found inside its function {f:#x} -> {to:#x}  (the function is {sure})\n", self.old)
+                }
+                _ => format!("{:#x} -> not found\n", self.old),
+            },
             _ => format!("{:#x} -> {}  ({sure})\n", self.old, show(self.new)),
         };
-        if let (Some(f), Some(to)) = (self.function.filter(|f| *f != self.old), self.new_function) {
+        if let (Some(f), Some(to)) = (self.function.filter(|f| *f != self.old && self.new.is_some()), self.new_function) {
             s += &format!("  in the function {f:#x} -> {to:#x}\n");
         }
         for r in &self.reasons {

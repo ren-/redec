@@ -3,6 +3,7 @@
 
 use crate::account::{self, AccountStats};
 use crate::disasm::Flow;
+use crate::ir::Stmt;
 use crate::program::Program;
 use crate::refs::{How, Ref};
 use crate::DecompiledFunction;
@@ -115,7 +116,7 @@ impl Program {
     }
 
     fn write_sources(&self, s: &mut String, f: u64) {
-        let refs: Vec<Ref> = self.references(f).into_iter().filter(|r| r.func != Some(f) || matches!(r.how, How::Pointer | How::ExceptionTable)).collect();
+        let refs: Vec<Ref> = self.references(f).into_iter().filter(|r| r.func != Some(f) || matches!(r.how, How::Pointer | How::Offset | How::ExceptionTable)).collect();
         let _ = writeln!(s, "\n== Leads to it");
         let mut code: BTreeMap<(u64, How), usize> = BTreeMap::new();
         for r in &refs {
@@ -132,6 +133,11 @@ impl Program {
             let _ = writeln!(s, "{at:#x}  pointer in data{}", self.table_note(at));
         }
         more(s, pointers.len(), SHOWN);
+        let offsets: Vec<u64> = refs.iter().filter(|r| r.how == How::Offset).map(|r| r.src).collect();
+        for at in offsets.iter().take(SHOWN) {
+            let _ = writeln!(s, "{at:#x}  possible: a 32-bit number equal to its offset in the image, such as in exception data or a jump table");
+        }
+        more(s, offsets.len(), SHOWN);
         for r in refs.iter().filter(|r| r.how == How::Handler).take(SHOWN) {
             let _ = writeln!(s, "{:#x}  {} that function", r.src, r.how.text());
         }
@@ -141,7 +147,8 @@ impl Program {
         if f == self.bin.entry {
             let _ = writeln!(s, "the entry point of the program");
         } else if code.is_empty() && !refs.iter().any(|r| matches!(r.how, How::Pointer | How::Handler)) {
-            let _ = writeln!(s, "nothing found: unused, or reached in a way the file does not show");
+            let certain = if offsets.is_empty() { "nothing found" } else { "nothing certain found" };
+            let _ = writeln!(s, "{certain}: unused, or reached in a way the file does not show");
         }
     }
 
@@ -286,9 +293,14 @@ impl Program {
         if unknown > 0 {
             let _ = writeln!(s, "{unknown} conditions the code does not prove, printed as __unknown");
         }
-        let asm = d.structured_c.matches("__asm").count();
-        if asm > 0 {
-            let _ = writeln!(s, "{asm} instructions printed as __asm");
+        let mut kept = BTreeMap::new();
+        for st in d.lifted.blocks.iter().flat_map(|b| &b.stmts) {
+            if let Stmt::Asm { va, text, .. } = st {
+                kept.insert(va, text);
+            }
+        }
+        for (va, text) in &kept {
+            let _ = writeln!(s, "{va:#x}  {text}  (only a comment in the C)");
         }
         for l in account::check(&self.bin, d, self.resolver().clobbers, &mut AccountStats::default()) {
             let _ = writeln!(s, "{:#x}  {} is not in the C ({})", l.ip, l.text, l.what);

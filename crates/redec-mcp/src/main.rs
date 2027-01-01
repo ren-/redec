@@ -148,7 +148,7 @@ fn handle_call(id: Option<Value>, req: &Value, cache: &mut HashMap<String, Progr
             None => "could not resolve target".into(),
         },
         "redec_decompile" => match resolve(prog, arg_target(&args)) {
-            Some(va) => prog.decompile(&prog.find_function(va)).structured_c,
+            Some(va) => prog.decompile(&prog.function_at(va)).structured_c,
             None => "could not resolve target".into(),
         },
         "redec_read" => match resolve(prog, arg_target(&args)) {
@@ -181,7 +181,7 @@ fn handle_call(id: Option<Value>, req: &Value, cache: &mut HashMap<String, Progr
         },
         "redec_callees" => match resolve(prog, arg_target(&args)) {
             Some(va) => {
-                let f = prog.find_function(va);
+                let f = prog.function_at(va);
                 let c = prog.callees(&f);
                 let mut s = format!("{} callees of {}:\n", c.len(), prog.name_of(f.va));
                 for v in c {
@@ -231,7 +231,7 @@ fn match_text(cache: &mut HashMap<String, Program>, old: &str, args: &Value) -> 
 }
 
 fn account_text(prog: &Program, va: u64) -> String {
-    let d = prog.decompile(&prog.find_function(va));
+    let d = prog.decompile(&prog.function_at(va));
     let mut stats = AccountStats::default();
     let losses = account::check(&prog.bin, &d, prog.resolver().clobbers, &mut stats);
     let mut s = format!("{} writes the code needs, {} of them not in the C\n", stats.live_writes, losses.len());
@@ -272,7 +272,7 @@ fn functions_text(prog: &Program, limit: usize) -> String {
 }
 
 fn disasm_text(prog: &Program, va: u64) -> String {
-    let f = prog.find_function(va);
+    let f = prog.function_at(va);
     let dis = redec_core::default_backend(prog.bin.arch);
     let graph = cfg::build(&prog.bin, dis.as_ref(), &f);
     let mut s = format!("{} @ {:#x}\n", prog.name_of(f.va), f.va);

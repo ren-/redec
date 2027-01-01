@@ -95,6 +95,7 @@ pub fn stmt_c(s: &Stmt) -> String {
             target,
             args,
             also,
+            extra,
             ..
         } => {
             let callee = match name {
@@ -105,11 +106,14 @@ pub fn stmt_c(s: &Stmt) -> String {
                 },
             };
             let arglist = args.iter().map(expr_c).collect::<Vec<_>>().join(", ");
-            let note = if also.is_empty() {
+            let mut note = if also.is_empty() {
                 String::new()
             } else {
                 format!("  /* {} also set */", also.join(", "))
             };
+            if !extra.is_empty() {
+                note += &format!("  /* may also read {} */", extra.join(", "));
+            }
             match ret {
                 Some(r) => format!("{} = {}({});{}", expr_c(r), callee, arglist, note),
                 None => format!("{}({});{}", callee, arglist, note),
@@ -181,6 +185,9 @@ pub fn expr_c(e: &Expr) -> String {
 fn imm_c(v: i64) -> String {
     if v.abs() < 256 {
         format!("{}", v)
+    } else if (-0xffff_ffff..=-0x8000_0000).contains(&v) {
+        // Without the suffix C negates an unsigned 32-bit number.
+        format!("-0x{:x}LL", v.unsigned_abs())
     } else if v < 0 {
         format!("-0x{:x}", v.unsigned_abs())
     } else {
@@ -203,7 +210,7 @@ fn escape_str(s: &str) -> String {
     out
 }
 
-fn ctype(size: u8) -> &'static str {
+pub fn ctype(size: u8) -> &'static str {
     match size {
         1 => "uint8_t",
         2 => "uint16_t",
@@ -211,7 +218,10 @@ fn ctype(size: u8) -> &'static str {
         8 => "uint64_t",
         0x84 => "float",
         0x88 => "double",
+        10 => "long double",
         16 => "__m128",
+        32 => "__m256",
+        64 => "__m512",
         _ => "void",
     }
 }

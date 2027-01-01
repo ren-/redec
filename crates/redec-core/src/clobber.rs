@@ -51,6 +51,8 @@ pub struct Callee {
     /// Argument registers it reads before writing them: bits 0..4 for rcx rdx
     /// r8 r9, 4..8 for xmm0 to xmm3. Empty when none was found.
     pub reads: u8,
+    /// Those it may read in code that was not followed.
+    pub may_read: u8,
     pub cookie_check: bool,
 }
 
@@ -58,13 +60,27 @@ impl Callee {
     pub const UNKNOWN: Callee = Callee {
         clobbers: VOLATILE,
         reads: 0,
+        may_read: 0xff,
         cookie_check: false,
     };
 }
 
 /// Results per call target, shared by the threads of a whole-binary run.
 #[derive(Default)]
-pub struct ClobberCache(RwLock<HashMap<u64, Callee>>);
+pub struct ClobberCache(RwLock<HashMap<u64, Callee>>, RwLock<HashMap<u64, Set>>);
+
+/// Volatile registers a call to `va` may change.
+pub fn changes(bin: &Binary, va: u64, cache: Option<&ClobberCache>) -> Set {
+    if let Some(c) = cache.and_then(|c| c.1.read().ok()?.get(&va).copied()) {
+        return c;
+    }
+    // Without the other results, which depend on who asked first.
+    let result = explore(bin, va, 0, &mut { MAX_INSNS }, None).unwrap_or(VOLATILE);
+    if let Some(mut map) = cache.and_then(|c| c.1.write().ok()) {
+        map.insert(va, result);
+    }
+    result
+}
 
 pub fn callee(bin: &Binary, va: u64, cache: Option<&ClobberCache>) -> Callee {
     if bin.arch.bitness() != 64 {
@@ -75,13 +91,15 @@ pub fn callee(bin: &Binary, va: u64, cache: Option<&ClobberCache>) -> Callee {
     }
     let cookie_check = is_cookie_check(bin, va);
     let mut budget = MAX_INSNS;
+    let (reads, may_read) = reads(bin, va, 0, &mut { MAX_INSNS }, cache);
     let result = Callee {
         clobbers: if cookie_check {
             gpr(1)
         } else {
             explore(bin, va, 0, &mut budget, cache).unwrap_or(VOLATILE)
         },
-        reads: reads(bin, va, 0, &mut { MAX_INSNS }),
+        reads,
+        may_read: may_read & !reads,
         cookie_check,
     };
     if let Some(mut map) = cache.and_then(|c| c.0.write().ok()) {
@@ -197,12 +215,22 @@ fn explore(
 /// Argument registers in the order of [`Callee::reads`].
 const ARGS: [Set; 8] = [gpr(1), gpr(2), gpr(8), gpr(9), xmm(0), xmm(1), xmm(2), xmm(3)];
 
-/// Argument registers that some path from `va` reads before it writes them.
-fn reads(bin: &Binary, va: u64, depth: usize, budget: &mut usize) -> u8 {
-    let bits = |set: Set| ARGS.iter().enumerate().fold(0u8, |m, (k, r)| m | ((set & r != 0) as u8) << k);
+/// The set of the argument registers in `bits`.
+pub fn arg_set(bits: u8) -> Set {
+    ARGS.iter().enumerate().filter(|(k, _)| bits >> k & 1 != 0).fold(0, |m, (_, r)| m | r)
+}
+
+/// The argument registers in a set, as in [`Callee::reads`].
+pub fn arg_bits(set: Set) -> u8 {
+    ARGS.iter().enumerate().fold(0u8, |m, (k, r)| m | ((set & r != 0) as u8) << k)
+}
+
+/// Argument registers that some path from `va` reads before it writes them, and
+/// those that code which was not followed may read.
+fn reads(bin: &Binary, va: u64, depth: usize, budget: &mut usize, cache: Option<&ClobberCache>) -> (u8, u8) {
     let mut factory = InstructionInfoFactory::new();
     let mut insn = Instruction::default();
-    let mut found = 0u8;
+    let (mut found, mut open) = (0u8, 0u8);
     // Where a path started, with the registers already written there.
     let mut seen: Vec<(u64, u8)> = Vec::new();
     let mut work = vec![(va, 0u8)];
@@ -212,20 +240,26 @@ fn reads(bin: &Binary, va: u64, depth: usize, budget: &mut usize) -> u8 {
         }
         seen.push((start, written));
         let Some(bytes) = bin.bytes_at(start, 1024) else {
+            open |= !written;
             continue;
         };
         let mut dec = Decoder::with_ip(64, bytes, start, DecoderOptions::NONE);
-        while *budget > 0 && dec.can_decode() && found | written != 0xff {
+        while found | written != 0xff {
+            if *budget == 0 || !dec.can_decode() {
+                open |= !written;
+                break;
+            }
             *budget -= 1;
             dec.decode_out(&mut insn);
             if insn.is_invalid() {
+                open |= !written;
                 break;
             }
             // `push rcx` only makes room on the stack.
             if insn.mnemonic() != Mnemonic::Push {
                 let (mut r, mut w) = (0, 0);
                 for u in factory.info(&insn).used_registers() {
-                    let bit = bits(reg_bit(u.register()));
+                    let bit = arg_bits(reg_bit(u.register()));
                     match u.access() {
                         OpAccess::Read | OpAccess::CondRead => r |= bit,
                         OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
@@ -247,14 +281,27 @@ fn reads(bin: &Binary, va: u64, depth: usize, budget: &mut usize) -> u8 {
                     break;
                 }
                 FlowControl::Call => {
-                    if depth < MAX_DEPTH && is_imm(insn.op0_kind()) {
-                        found |= reads(bin, insn.near_branch_target(), depth + 1, budget) & !written;
+                    if depth == MAX_DEPTH || !is_imm(insn.op0_kind()) {
+                        open |= !written;
+                        break;
                     }
+                    let to = insn.near_branch_target();
+                    let inner = reads(bin, to, depth + 1, budget, cache);
+                    found |= inner.0 & !written;
+                    open |= inner.1 & !written;
+                    // What the inner call leaves alone can still be read.
+                    if *budget > 0 && found | written != 0xff {
+                        written |= arg_bits(changes(bin, to, cache));
+                    }
+                }
+                FlowControl::Return | FlowControl::Exception => break,
+                FlowControl::Interrupt if insn.mnemonic() == Mnemonic::Int3 || insn.immediate8() == 0x29 => break,
+                _ => {
+                    open |= !written;
                     break;
                 }
-                _ => break,
             }
         }
     }
-    found
+    (found, open)
 }

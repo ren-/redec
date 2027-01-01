@@ -196,12 +196,17 @@ pub enum Stmt {
         /// Argument registers written before the call that are not in `args`,
         /// because the value has another use and the slot another register.
         also: Vec<&'static str>,
+        /// The same where the callee may still read the register, so the write
+        /// has to stay.
+        extra: Vec<&'static str>,
         /// Stack pointer at the call, relative to function entry, when known.
         sp: Option<i64>,
         /// Volatile registers the callee may change, as a [`crate::clobber::Set`].
         clobbers: u64,
         /// Argument registers the callee reads, as [`crate::clobber::Callee::reads`].
         reads: u8,
+        /// Those it may read in code that was not followed.
+        may_read: u8,
     },
     /// if (cond) goto target;
     Branch { cond: Expr, target: u64 },

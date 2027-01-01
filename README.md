@@ -351,11 +351,17 @@ and the return type, and emits a typed signature with local declarations.
 - Type recovery is lightweight: scalar types and widths, not full struct/field
   reconstruction.
 - Call-argument arity is heuristic: registers written before the call, and
-  parameters passed on unchanged to a direct callee that reads them. A call can
+  parameters passed on unchanged to a direct callee that reads them. Where an
+  integer and a float register share a slot, the one the callee reads is shown, and
+  a note names the other if code that was not followed may read it. A call can
   show more arguments than the callee takes; calls through a pointer do not show
   parameters that are passed on unchanged.
-- `account` proves that no register or memory write is missing from the C. It does
-  not prove that an expression is right.
+- `account` finds register and memory writes without a statement in the C, writes
+  the cleanup removed although something reads them, and stores that became
+  narrower. It does not check that an expression is right.
+- `xref` also lists 32-bit numbers in data that equal the offset of the address in
+  the image. Exception data and jump tables use such numbers, but one can be there
+  by chance, so they are marked as possible.
 - `match` uses code, callers, callees, strings, tables of names and the order of
   functions. Copies that nothing tells apart are reported as not found.
 - The Capstone backend is behind a feature flag; iced-x86 is the default.

@@ -25,6 +25,8 @@ pub enum How {
     Address,
     /// A pointer stored in a data section.
     Pointer,
+    /// A 32-bit number in data equal to the distance from the image base.
+    Offset,
     /// An entry of the exception table starts here.
     ExceptionTable,
     /// The exception handler of a function.
@@ -43,6 +45,7 @@ impl How {
             How::ReadWrite => "read and write",
             How::Address => "address taken",
             How::Pointer => "pointer in data",
+            How::Offset => "possible 32-bit offset in data",
             How::ExceptionTable => "exception table",
             How::Handler => "exception handler of",
             How::JumpTable => "jump table",
@@ -101,8 +104,8 @@ impl Program {
         let mut out = self.code_references(va);
         let found = |src: u64, how: How, func: Option<u64>| Ref { src, how, func, base: va };
 
-        for src in self.pointers_to(va) {
-            out.push(found(src, How::Pointer, None));
+        for (src, how) in self.data_references(va) {
+            out.push(found(src, how, None));
         }
         let i = self.bin.pdata.partition_point(|p| p.0 < va);
         if self.bin.pdata.get(i).is_some_and(|p| p.0 == va) {
@@ -125,10 +128,24 @@ impl Program {
         out
     }
 
-    /// Aligned pointers to `va` in the data sections.
-    pub fn pointers_to(&self, va: u64) -> Vec<u64> {
+    /// Aligned pointers to `va` in the data sections, and aligned 32-bit numbers
+    /// that are its distance from the image base. Such a number can also be there
+    /// by chance.
+    pub fn data_references(&self, va: u64) -> Vec<(u64, How)> {
         let width = (self.bin.arch.bitness() / 8) as usize;
         let want = &va.to_le_bytes()[..width];
+        let is_handler = self.bin.handlers.iter().any(|h| h.1 == va);
+        let offset = va
+            .checked_sub(self.bin.image_base)
+            .and_then(|o| u32::try_from(o).ok())
+            .filter(|&o| width == 8 && o != 0 && !is_handler)
+            .map(u32::to_le_bytes);
+        // The exception table and the unwind data name a function by its start
+        // and end. That is no use of it.
+        let bounds = |next: Option<&[u8]>| {
+            let end = next.map(|b| self.bin.image_base + u32::from_le_bytes(b.try_into().unwrap()) as u64);
+            end.is_some_and(|e| self.bin.pdata.binary_search(&(va, e)).is_ok())
+        };
         const PART: usize = 1 << 18;
         self.bin
             .sections
@@ -138,10 +155,19 @@ impl Program {
             .collect::<Vec<_>>()
             .into_par_iter()
             .flat_map_iter(|(at, d)| {
-                d.chunks_exact(width)
-                    .enumerate()
-                    .filter(|(_, c)| *c == want)
-                    .map(move |(i, _)| at + (i * width) as u64)
+                let mut out = Vec::new();
+                for (i, _) in d.chunks_exact(width).enumerate().filter(|(_, c)| *c == want) {
+                    out.push((at + (i * width) as u64, How::Pointer));
+                }
+                let Some(offset) = offset else {
+                    return out;
+                };
+                for (i, _) in d.chunks_exact(4).enumerate().filter(|(_, c)| **c == offset) {
+                    if !bounds(d.get(4 * i + 4..4 * i + 8)) {
+                        out.push((at + 4 * i as u64, How::Offset));
+                    }
+                }
+                out
             })
             .collect()
     }
@@ -154,7 +180,7 @@ impl Program {
         }
         match r.func {
             Some(f) => s += &format!("  (in {})", self.name_of(f)),
-            None if matches!(r.how, How::Pointer) => {}
+            None if matches!(r.how, How::Pointer | How::Offset) => {}
             None => s += "  (outside known functions)",
         }
         s

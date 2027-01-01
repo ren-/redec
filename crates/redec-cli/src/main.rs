@@ -292,7 +292,7 @@ fn functions(binary: &PathBuf, limit: usize) -> Result<()> {
 fn disasm(binary: &PathBuf, target: &str) -> Result<()> {
     let p = Program::load(binary)?;
     let va = resolve(&p, target)?;
-    let f = p.find_function(va);
+    let f = p.function_at(va);
     let dis = redec_core::default_backend(p.bin.arch);
     let graph = cfg::build(&p.bin, dis.as_ref(), &f);
     println!("; {} @ {:#x}  ({} blocks)", p.name_of(f.va), f.va, graph.blocks.len());
@@ -307,7 +307,7 @@ fn disasm(binary: &PathBuf, target: &str) -> Result<()> {
 fn pseudo(binary: &PathBuf, target: &str, structured: bool) -> Result<()> {
     let p = Program::load(binary)?;
     let va = resolve(&p, target)?;
-    let f = p.find_function(va);
+    let f = p.function_at(va);
     let d = p.decompile(&f);
     println!(
         "// {} @ {:#x}  ({} blocks, {} insns)",
@@ -480,7 +480,7 @@ fn callers(binary: &PathBuf, target: &str) -> Result<()> {
 fn callees(binary: &PathBuf, target: &str) -> Result<()> {
     let p = Program::load(binary)?;
     let va = resolve(&p, target)?;
-    let f = p.find_function(va);
+    let f = p.function_at(va);
     let c = p.callees(&f);
     println!("{} callees of {}:", c.len(), p.name_of(f.va));
     for callee in c {
@@ -532,7 +532,7 @@ fn account(binary: &PathBuf, targets: &[String], limit: usize, json: Option<Path
     } else {
         let mut r = account::AccountReport::default();
         for t in targets {
-            let d = p.decompile(&p.find_function(resolve(&p, t)?));
+            let d = p.decompile(&p.function_at(resolve(&p, t)?));
             r.losses.extend(account::check(&p.bin, &d, p.resolver().clobbers, &mut r.stats));
         }
         r
@@ -549,6 +549,7 @@ fn account(binary: &PathBuf, targets: &[String], limit: usize, json: Option<Path
         let why = match l.reason {
             account::Reason::NotLifted => "no statement",
             account::Reason::Removed => "removed",
+            account::Reason::Narrower => "in the C",
         };
         println!("  {:#x}  {:<44} {} {}  (in {})", l.ip, l.text, l.what, why, p.name_of(l.function));
     }

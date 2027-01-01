@@ -837,3 +837,189 @@ fn read_lists_what_the_function_uses() {
         assert!(text.contains(want), "no {want} in\n{text}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Statements that were false
+// ---------------------------------------------------------------------------
+
+/// `f` at the start of the code, calling `callee`; the C of `f`.
+fn call_to(before: &[iced_x86::Instruction], callee: &[iced_x86::Instruction]) -> String {
+    use iced_x86::{Code, Instruction, Register::*};
+    let at = TEXT + 0x80;
+    let mut f = vec![Instruction::with2(Code::Sub_rm64_imm8, RSP, 0x28).unwrap()];
+    f.extend_from_slice(before);
+    f.push(Instruction::with_branch(Code::Call_rel32_64, at).unwrap());
+    f.push(Instruction::with2(Code::Add_rm64_imm8, RSP, 0x28).unwrap());
+    f.push(Instruction::with(Code::Retnq));
+    let (f, callee) = (assemble(&f), assemble_at(at, callee));
+    let p = redec_core::Program::from_binary(image(&[(TEXT, &f), (at, &callee)], &[], &[]));
+    p.decompile(&p.find_function(TEXT)).structured_c
+}
+
+/// An integer and a float register share each argument slot. The argument is
+/// the one the callee reads, whatever was written to the other.
+#[test]
+fn an_argument_is_the_register_the_callee_reads() {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    let ret = Instruction::with(Code::Retnq);
+    let reads_rcx = [Instruction::with2(Code::Mov_rm64_imm32, MemoryOperand::with_base(RCX), 0).unwrap(), ret];
+    let reads_xmm0 = [Instruction::with2(Code::Mulss_xmm_xmmm32, XMM0, XMM0).unwrap(), ret];
+    let copy = [
+        Instruction::with2(Code::Movups_xmm_xmmm128, XMM0, MemoryOperand::with_base(RCX)).unwrap(),
+        Instruction::with2(Code::Movups_xmmm128_xmm, MemoryOperand::with_base_displ(RCX, 0x10), XMM0).unwrap(),
+    ];
+    assert_has(&call_to(&copy, &reads_rcx), "sub_140001080(rcx)");
+    let both = [
+        Instruction::with2(Code::Mov_r32_imm32, ECX, 5).unwrap(),
+        Instruction::with2(Code::Movss_xmm_xmmm32, XMM0, MemoryOperand::with_base(RDX)).unwrap(),
+    ];
+    let c = call_to(&both, &reads_rcx);
+    assert_has(&c, "sub_140001080(5)");
+    assert_lacks(&c, "either");
+    let c = call_to(&both, &reads_xmm0);
+    assert!(c.contains("sub_140001080(xmm0)") || c.contains("sub_140001080(*(float*)(rdx))"), "{c}");
+}
+
+/// A callee that was not followed to the end may read the other register of a
+/// slot too, so what was written there stays in the C.
+#[test]
+fn what_the_callee_may_read_stays() {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    let before = [
+        Instruction::with2(Code::Mov_r32_imm32, ECX, 5).unwrap(),
+        Instruction::with2(Code::Movss_xmm_xmmm32, XMM0, MemoryOperand::with_base(RDX)).unwrap(),
+        Instruction::with2(Code::Addss_xmm_xmmm32, XMM0, XMM0).unwrap(),
+    ];
+    let load = Instruction::with2(Code::Mov_r64_rm64, RAX, MemoryOperand::with_base(RCX)).unwrap();
+    let c = call_to(&before, &[load, Instruction::with1(Code::Jmp_rm64, MemoryOperand::with_base(RAX)).unwrap()]);
+    assert_has(&c, "sub_140001080(5);  /* may also read xmm0 */");
+    assert_has(&c, "xmm0 = (xmm0 + xmm0);");
+    // This one is known not to.
+    let c = call_to(&before, &[load, Instruction::with(Code::Retnq)]);
+    assert_has(&c, "sub_140001080(5);");
+    assert_lacks(&c, "may also read");
+}
+
+/// What a register held before it was written again is no reference.
+#[test]
+fn an_overwritten_image_base_makes_no_reference() {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    let base = |r| Instruction::with2(Code::Lea_r64_m, r, MemoryOperand::with_base_displ(RIP, BASE as i64)).unwrap();
+    let table = |r, o: u64| {
+        let m = MemoryOperand::new(r, RDX, 4, (RDATA + o - BASE) as i64, 8, false, iced_x86::Register::None);
+        Instruction::with2(Code::Mov_r32_rm32, R10D, m).unwrap()
+    };
+    let (callee, other) = (TEXT + 0x200, TEXT + 0x100);
+    // Held over a jump past code that overwrites it, and over a call that
+    // leaves it alone; gone after the load, and in the next function.
+    let f = assemble(&[
+        base(R9),
+        Instruction::with2(Code::Test_rm32_r32, ECX, ECX).unwrap(),
+        labelled_branch(Code::Je_rel8_64, 1),
+        Instruction::with2(Code::Mov_r64_rm64, R9, MemoryOperand::with_base(RCX)).unwrap(),
+        table(R9, 0x10),
+        Instruction::with(Code::Retnq),
+        label(table(R9, 0x20), 1),
+        Instruction::with_branch(Code::Call_rel32_64, callee).unwrap(),
+        table(R9, 0x30),
+        base(RBX),
+        Instruction::with(Code::Retnq),
+    ]);
+    let g = assemble_at(other, &[table(RBX, 0x40), Instruction::with(Code::Retnq)]);
+    let p = redec_core::Program::from_binary(image(&[(TEXT, &f), (other, &g), (callee, &[0xc3])], &[0; 0x100], &[]));
+    let seen = |o: u64| !p.references(RDATA + o).is_empty();
+    assert_eq!([0x10, 0x20, 0x30, 0x40].map(seen), [false, true, true, false]);
+}
+
+fn label(mut i: iced_x86::Instruction, label: u64) -> iced_x86::Instruction {
+    i.set_ip(label);
+    i
+}
+
+fn labelled_branch(code: iced_x86::Code, to: u64) -> iced_x86::Instruction {
+    iced_x86::Instruction::with_branch(code, to).unwrap()
+}
+
+/// Exception data and jump tables name code by its distance from the image base.
+/// The exception table's own entries do so too, and are no use of the function.
+#[test]
+fn read_shows_possible_offsets_in_data() {
+    let mut rdata = vec![0u8; 0x40];
+    let offset = (TEXT - BASE) as u32;
+    // A copy of the function's entry, then a table.
+    rdata[0x10..0x14].copy_from_slice(&offset.to_le_bytes());
+    rdata[0x14..0x18].copy_from_slice(&(offset + 1).to_le_bytes());
+    rdata[0x24..0x28].copy_from_slice(&offset.to_le_bytes());
+    let text = redec_core::Program::from_binary(image(&[(TEXT, &[0xc3])], &rdata, &[])).read(TEXT);
+    assert_has(&text, "0x140002024  possible: ");
+    assert_lacks(&text, "0x140002010");
+    assert_has(&text, "nothing certain found");
+}
+
+/// An instruction that is only a comment in the C is not resolved.
+#[test]
+fn read_counts_instructions_kept_as_comments() {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    let code = assemble(&[
+        Instruction::with2(Code::Xchg_rm32_r32, MemoryOperand::with_base(RCX), EDX).unwrap(),
+        Instruction::with(Code::Retnq),
+    ]);
+    let text = redec_core::Program::from_binary(image(&[(TEXT, &code)], &[], &[])).read(TEXT);
+    let open = &text[text.find("== Not resolved").unwrap()..text.find("== C\n").unwrap()];
+    assert_has(open, "xchg");
+    assert_lacks(open, "nothing");
+}
+
+/// A stack slot is declared as wide as it is written, and the audit sees a
+/// store that became narrower.
+#[test]
+fn wide_stores_stay_wide() {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    let code = assemble(&[
+        Instruction::with2(Code::Sub_rm64_imm8, RSP, 0x38).unwrap(),
+        Instruction::with2(Code::Movdqu_xmm_xmmm128, XMM0, MemoryOperand::with_base(RCX)).unwrap(),
+        Instruction::with2(Code::Movdqu_xmmm128_xmm, MemoryOperand::with_base_displ(RSP, 0x20), XMM0).unwrap(),
+        Instruction::with2(Code::Lea_r64_m, RCX, MemoryOperand::with_base_displ(RSP, 0x20)).unwrap(),
+        Instruction::with_branch(Code::Call_rel32_64, TEXT + 0x800).unwrap(),
+        Instruction::with2(Code::Add_rm64_imm8, RSP, 0x38).unwrap(),
+        Instruction::with(Code::Retnq),
+    ]);
+    let bin = image(&[(TEXT, &code)], &[], &[]);
+    let mut d = decompile(&code);
+    assert_has(&d.structured_c, "__m128 var_18;");
+    assert_eq!(lost(&bin, &d).len(), 0, "{}", d.structured_c);
+    for s in d.lifted.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+        if let redec_core::ir::Stmt::Store { size, .. } = s {
+            *size = 8;
+        }
+    }
+    assert_eq!(lost(&bin, &d).len(), 1);
+}
+
+/// The flags after a call are the callee's.
+#[test]
+fn flags_do_not_survive_a_call() {
+    use iced_x86::{Code, Instruction, Register::*};
+    let code = |call: bool| {
+        let mut v = vec![Instruction::with2(Code::Cmp_rm32_imm8, EBX, 5).unwrap()];
+        v.extend(call.then(|| Instruction::with_branch(Code::Call_rel32_64, TEXT + 0x800).unwrap()));
+        v.push(labelled_branch(Code::Jl_rel8_64, 1));
+        v.push(Instruction::with1(Code::Inc_rm32, ESI).unwrap());
+        v.push(label(Instruction::with(Code::Retnq), 1));
+        assemble(&v)
+    };
+    assert_lacks(&decompile(&code(false)).structured_c, "__unknown(");
+    assert_has(&decompile(&code(true)).structured_c, "__unknown(");
+}
+
+/// C reads `-0x80000000` as a positive number.
+#[test]
+fn the_lowest_32_bit_number_keeps_its_sign() {
+    use iced_x86::{Code, Instruction, MemoryOperand, Register::*};
+    let c = decompile(&assemble(&[
+        Instruction::with2(Code::Mov_rm64_imm32, MemoryOperand::with_base(RCX), i32::MIN).unwrap(),
+        Instruction::with(Code::Retnq),
+    ]))
+    .structured_c;
+    assert_has(&c, "= -0x80000000LL;");
+}
