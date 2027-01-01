@@ -152,6 +152,10 @@ fn main() -> Result<()> {
         }
         eprintln!("{info}");
     }));
+    redec_core::pool::deep(run)
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Info { binary } => info(&binary),

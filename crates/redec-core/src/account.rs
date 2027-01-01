@@ -17,7 +17,6 @@ use iced_x86::{
     Decoder, DecoderOptions, Formatter, Instruction, InstructionInfoFactory, Mnemonic, NasmFormatter,
     FlowControl, OpAccess, OpKind, Register, RflagsBits,
 };
-use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
@@ -431,16 +430,11 @@ fn insn_text(bin: &Binary, ip: u64) -> String {
 /// Check every function.
 pub fn run(prog: &Program) -> AccountReport {
     let t0 = std::time::Instant::now();
-    let parts: Vec<(AccountStats, Vec<Loss>)> = prog
-        .funcs
-        .par_iter()
-        .with_max_len(1)
-        .map(|f| {
-            let mut counts = AccountStats::default();
-            let losses = check(&prog.bin, &prog.decompile(f), prog.resolver().clobbers, &mut counts);
-            (counts, losses)
-        })
-        .collect();
+    let parts: Vec<(AccountStats, Vec<Loss>)> = crate::pool::map(&prog.funcs, |f| {
+        let mut counts = AccountStats::default();
+        let losses = check(&prog.bin, &prog.decompile(f), prog.resolver().clobbers, &mut counts);
+        (counts, losses)
+    });
     let mut r = AccountReport::default();
     for (c, losses) in parts {
         let s = &mut r.stats;

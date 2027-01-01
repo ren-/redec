@@ -21,6 +21,7 @@ pub mod ir;
 pub mod lift;
 pub mod loader;
 pub mod matching;
+pub mod pool;
 pub mod program;
 pub mod reading;
 pub mod refs;

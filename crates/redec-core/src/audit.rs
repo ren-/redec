@@ -9,7 +9,6 @@ use crate::program::Program;
 use crate::stack::{self, SpState};
 use crate::DecompiledFunction;
 use iced_x86::{Decoder, DecoderOptions, Instruction, InstructionInfoFactory};
-use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashSet;
 
@@ -195,12 +194,7 @@ fn audit_one(bin: &Binary, va: u64, d: &DecompiledFunction) -> FnAudit {
 /// Decompile every function in parallel and check it.
 pub fn run(prog: &Program) -> AuditReport {
     let t0 = std::time::Instant::now();
-    let results: Vec<FnAudit> = prog
-        .funcs
-        .par_iter()
-        .with_max_len(1)
-        .map(|f| audit_one(&prog.bin, f.va, &prog.decompile(f)))
-        .collect();
+    let results: Vec<FnAudit> = crate::pool::map(&prog.funcs, |f| audit_one(&prog.bin, f.va, &prog.decompile(f)));
     let seconds = t0.elapsed().as_secs_f64();
 
     let mut r = AuditReport::default();

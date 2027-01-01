@@ -10,6 +10,10 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 
 fn main() {
+    redec_core::pool::deep(serve)
+}
+
+fn serve() {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut cache: HashMap<String, Program> = HashMap::new();

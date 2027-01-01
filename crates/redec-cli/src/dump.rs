@@ -4,7 +4,6 @@
 //! calls, strings, and imports.
 
 use anyhow::{anyhow, Context, Result};
-use rayon::prelude::*;
 use redec_core::{cfg, Function, Program};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -180,10 +179,7 @@ pub fn dump(binary: &PathBuf, out: &PathBuf, names: Option<PathBuf>) -> Result<(
 
     let t1 = Instant::now();
     let dis = redec_core::default_backend(p.bin.arch);
-    let rows: Vec<Result<Row>> = p
-        .funcs
-        .par_iter()
-        .map(|f| {
+    let rows: Vec<Result<Row>> = redec_core::pool::map(&p.funcs, |f| {
             let d = p.decompile(f);
             let blocks = d.cfg.blocks.len();
             let insns = d.cfg.instruction_count();
@@ -245,8 +241,7 @@ pub fn dump(binary: &PathBuf, out: &PathBuf, names: Option<PathBuf>) -> Result<(
                 structured,
                 pseudo,
             })
-        })
-        .collect();
+        });
     let mut rows = rows.into_iter().collect::<Result<Vec<Row>>>()?;
     rows.sort_by_key(|r| r.va);
     let decomp_s = t1.elapsed().as_secs_f64();

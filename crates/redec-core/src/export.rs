@@ -4,7 +4,6 @@
 
 use crate::func::FuncSource;
 use crate::program::Program;
-use rayon::prelude::*;
 use serde_json::json;
 
 const PRELOAD_BOUNDED: u8 = 0;
@@ -13,14 +12,10 @@ const PRELOAD_CHUNK: u8 = 2;
 
 /// (va, name, signature) for every function, sorted by address.
 fn signatures(prog: &Program) -> Vec<(u64, String, String)> {
-    let mut v: Vec<(u64, String, String)> = prog
-        .funcs
-        .par_iter()
-        .map(|f| {
-            let d = prog.decompile(f);
-            (f.va, prog.name_of(f.va), d.signature)
-        })
-        .collect();
+    let mut v: Vec<(u64, String, String)> = crate::pool::map(&prog.funcs, |f| {
+        let d = prog.decompile(f);
+        (f.va, prog.name_of(f.va), d.signature)
+    });
     v.sort_by_key(|(va, _, _)| *va);
     v
 }

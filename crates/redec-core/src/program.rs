@@ -13,7 +13,6 @@ use crate::xref::XrefIndex;
 use crate::{decompile_function, DecompileAllStats, DecompiledFunction};
 use anyhow::{Context, Result};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind};
-use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
@@ -119,14 +118,8 @@ impl Program {
     pub fn decompile_all(&self) -> (Vec<(u64, String)>, DecompileAllStats) {
         let res = self.resolver();
         let t0 = std::time::Instant::now();
-        let mut out: Vec<(u64, String)> = self
-            .funcs
-            .par_iter()
-            // The largest functions sit side by side; in one share of the work
-            // they would run one after another.
-            .with_max_len(1)
-            .map(|f| (f.va, decompile_function(&self.bin, f, &res).structured_c))
-            .collect();
+        let mut out: Vec<(u64, String)> =
+            crate::pool::map(&self.funcs, |f| (f.va, decompile_function(&self.bin, f, &res).structured_c));
         out.sort_by_key(|(va, _)| *va);
         let seconds = t0.elapsed().as_secs_f64();
         let n = out.len();
