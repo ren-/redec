@@ -122,6 +122,9 @@ impl Program {
         let mut out: Vec<(u64, String)> = self
             .funcs
             .par_iter()
+            // The largest functions sit side by side; in one share of the work
+            // they would run one after another.
+            .with_max_len(1)
             .map(|f| (f.va, decompile_function(&self.bin, f, &res).structured_c))
             .collect();
         out.sort_by_key(|(va, _)| *va);

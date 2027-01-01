@@ -198,6 +198,7 @@ pub fn run(prog: &Program) -> AuditReport {
     let results: Vec<FnAudit> = prog
         .funcs
         .par_iter()
+        .with_max_len(1)
         .map(|f| audit_one(&prog.bin, f.va, &prog.decompile(f)))
         .collect();
     let seconds = t0.elapsed().as_secs_f64();

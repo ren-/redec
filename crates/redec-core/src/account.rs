@@ -434,6 +434,7 @@ pub fn run(prog: &Program) -> AccountReport {
     let parts: Vec<(AccountStats, Vec<Loss>)> = prog
         .funcs
         .par_iter()
+        .with_max_len(1)
         .map(|f| {
             let mut counts = AccountStats::default();
             let losses = check(&prog.bin, &prog.decompile(f), prog.resolver().clobbers, &mut counts);
